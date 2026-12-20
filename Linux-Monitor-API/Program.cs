@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Linux_Monitor_API.Services.Alerts;
 using Linux_Monitor_API.Services.CPU;
 using Linux_Monitor_API.Services.Disk;
 using Linux_Monitor_API.Services.Information;
@@ -61,6 +62,9 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<LogsWebsocket>());
 
 builder.Services.AddSingleton<ServiceWebsocket>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<ServiceWebsocket>());
+
+builder.Services.AddSingleton<DiscordAlertService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<DiscordAlertService>());
 
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
