@@ -26,4 +26,8 @@ public class DiskInfo
     public double WriteMBps { get; set; }
 
     public string Health { get; set; } = "ok";
+    public int HealthPercent { get; set; } = 100;
+    public bool HealthReliable { get; set; }
+    public string HealthSource { get; set; } = "estimation";
+    public string? HealthNote { get; set; }
 }
