@@ -4,24 +4,26 @@ using Microsoft.AspNetCore.Mvc;
 namespace Linux_Monitor_API.Controllers.Services;
 
 [ApiController]
-[Route("api/processes")]
-public class ProcessesController : ControllerBase
+[Route("api/services")]
+public class ServicesController : ControllerBase
 {
     private readonly ServicesManager _manager;
 
-    public ProcessesController(ServicesManager manager)
-    {
-        _manager = manager;
-    }
+    public ServicesController(ServicesManager manager) => _manager = manager;
 
     [HttpGet]
     public async Task<IActionResult> Get()
     {
-        var processes = await _manager.GetServices();
+        return Ok(await _manager.GetServicesSnapshotAsync());
+    }
 
-        return Ok(new
-        {
-            processes
-        });
+    [HttpPost("{name}/{actionName}")]
+    public async Task<IActionResult> Control(string name, string actionName)
+    {
+        var (ok, message) = await _manager.ControlServiceAsync(name, actionName);
+        if (!ok)
+            return BadRequest(new { ok = false, message });
+
+        return Ok(new { ok = true, message });
     }
 }

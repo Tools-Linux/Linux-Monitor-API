@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+﻿using Linux_Monitor_API.Services.Information;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Linux_Monitor_API.Controllers.Information;
@@ -7,21 +7,14 @@ namespace Linux_Monitor_API.Controllers.Information;
 [Route("api/information")]
 public class InformationController : ControllerBase
 {
+    private readonly InformationServices _informationServices;
+
+    public InformationController(InformationServices informationServices) =>
+        _informationServices = informationServices;
+
     [HttpGet]
     public async Task<IActionResult> Get()
     {
-        var content = await System.IO.File.ReadAllTextAsync("/proc/uptime");
-        var uptimeSeconds = double.Parse(
-            content.Split(' ')[0],
-            CultureInfo.InvariantCulture);
-
-        var uptime = TimeSpan.FromSeconds(uptimeSeconds);
-
-        var formattedUptime = $"{uptime.Days:00}:{uptime.Hours:00}:{uptime.Minutes:00}:{uptime.Seconds:00}";
-
-        return Ok(new
-        {
-            time = formattedUptime
-        });
+        return Ok(await _informationServices.Get());
     }
 }

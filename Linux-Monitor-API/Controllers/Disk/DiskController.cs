@@ -7,18 +7,14 @@ namespace Linux_Monitor_API.Controllers.Disk;
 [Route("api/disk")]
 public class DiskController : ControllerBase
 {
-    
-    public readonly DiskServices _disk;
-    
-    public DiskController(DiskServices disk)
-    {
-        _disk = disk;
-    }
-    
+    private readonly DiskServices _disk;
+
+    public DiskController(DiskServices disk) => _disk = disk;
+
     [HttpGet]
-    public IActionResult Get()
+    public async Task<IActionResult> Get()
     {
-        var disk = _disk.Get();
+        var disk = await _disk.Get();
         return Ok(disk);
     }
 }

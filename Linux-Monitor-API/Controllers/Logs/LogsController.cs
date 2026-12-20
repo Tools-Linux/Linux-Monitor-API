@@ -8,12 +8,13 @@ namespace Linux_Monitor_API.Controllers.Logs;
 public class LogsController : ControllerBase
 {
     private readonly LogsServices _logsServices;
+
     public LogsController(LogsServices logsServices) => _logsServices = logsServices;
 
     [HttpGet]
-    public IActionResult Get()
+    public async Task<IActionResult> Get([FromQuery] int count = 100)
     {
-        var logs = _logsServices.Get();
+        var logs = await _logsServices.Get(count);
         return Ok(logs);
     }
 }

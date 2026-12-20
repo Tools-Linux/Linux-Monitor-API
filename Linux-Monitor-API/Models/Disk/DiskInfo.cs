@@ -1,5 +1,4 @@
-﻿
-namespace Linux_Monitor_API.Models.Disk;
+﻿namespace Linux_Monitor_API.Models.Disk;
 
 public class DiskSnapshot
 {
@@ -7,7 +6,6 @@ public class DiskSnapshot
     public double UsedGb { get; set; }
     public double FreeGb { get; set; }
     public double Usage { get; set; }
-
     public List<DiskInfo> Disks { get; set; } = [];
 }
 
@@ -20,8 +18,10 @@ public class DiskInfo
 
     public double SizeGB { get; set; }
     public double UsedGB { get; set; }
+    public double FreeGB { get; set; }
+    public double Usage { get; set; }
 
-    public double TempC { get; set; }
+    public double? TempC { get; set; }
     public double ReadMBps { get; set; }
     public double WriteMBps { get; set; }
 
