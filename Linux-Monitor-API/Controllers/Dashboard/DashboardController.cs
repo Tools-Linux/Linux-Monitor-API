@@ -5,6 +5,7 @@ using Linux_Monitor_API.Services.Memory;
 using Linux_Monitor_API.Services.Network;
 using Linux_Monitor_API.Services.Processes;
 using Linux_Monitor_API.Services.Services;
+using Linux_Monitor_API.Services.Version;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Linux_Monitor_API.Controllers.Dashboard;
@@ -20,6 +21,7 @@ public class DashboardController : ControllerBase
     private readonly NetworkServices _network;
     private readonly ProcessesServices _processes;
     private readonly ServicesManager _services;
+    private readonly VersionService _version;
 
     public DashboardController(
         CpuServices cpu,
@@ -28,7 +30,8 @@ public class DashboardController : ControllerBase
         InformationServices info,
         NetworkServices network,
         ProcessesServices processes,
-        ServicesManager services)
+        ServicesManager services,
+        VersionService version)
     {
         _cpu = cpu;
         _memory = memory;
@@ -37,13 +40,15 @@ public class DashboardController : ControllerBase
         _network = network;
         _processes = processes;
         _services = services;
+        _version = version;
     }
 
     [HttpGet("health")]
     public IActionResult Health() => Ok(new
     {
         status = "ok",
-        version = "1.0.0",
+        version = _version.ApiVersion,
+        dashboardVersion = _version.GetDashboardVersion(),
         timestamp = DateTimeOffset.UtcNow.ToString("O")
     });
 
