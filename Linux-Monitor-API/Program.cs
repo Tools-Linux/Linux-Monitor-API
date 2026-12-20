@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Linux_Monitor_API.Services.Alerts;
+using Linux_Monitor_API.Services.Auth;
 using Linux_Monitor_API.Services.CPU;
 using Linux_Monitor_API.Services.Disk;
 using Linux_Monitor_API.Services.Information;
@@ -8,8 +9,19 @@ using Linux_Monitor_API.Services.Memory;
 using Linux_Monitor_API.Services.Network;
 using Linux_Monitor_API.Services.Processes;
 using Linux_Monitor_API.Services.Services;
+using Linux_Monitor_API.Services.Version;
 using Linux_Monitor_API.Websocket;
 using Microsoft.Extensions.FileProviders;
+
+// Support SSH CLI check: dotnet Linux-Monitor-API.dll --version
+if (args.Any(a => a is "--version" or "-v" or "version"))
+{
+    var verSvc = new VersionService();
+    var info = await verSvc.GetVersionInfoAsync(forceRefresh: true);
+    Console.WriteLine($"Linux-Monitor API       : {info.Api.Current} (dernière: {info.Api.Latest ?? "inconnue"}{(info.Api.UpdateAvailable ? " — MISE À JOUR DISPONIBLE" : " — à jour")})");
+    Console.WriteLine($"Linux-Monitor Dashboard : {info.Dashboard.Current} (dernière: {info.Dashboard.Latest ?? "inconnue"}{(info.Dashboard.UpdateAvailable ? " — MISE À JOUR DISPONIBLE" : " — à jour")})");
+    return;
+}
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -53,6 +65,8 @@ builder.Services.AddSingleton<InformationServices>();
 builder.Services.AddSingleton<LogsServices>();
 builder.Services.AddSingleton<ServicesManager>();
 builder.Services.AddSingleton<ProcessesServices>();
+builder.Services.AddSingleton<VersionService>();
+builder.Services.AddSingleton<AuthService>();
 
 builder.Services.AddSingleton<DashboardWebSocket>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<DashboardWebSocket>());
@@ -76,6 +90,38 @@ app.UseSwaggerUI();
 
 app.UseRouting();
 app.UseCors("Frontend");
+
+// Session authentication middleware for /api/* and /ws/* when login page is enabled
+app.Use(async (context, next) =>
+{
+    var path = context.Request.Path;
+    var isProtectedRoute = path.StartsWithSegments("/api") || path.StartsWithSegments("/ws");
+
+    if (isProtectedRoute)
+    {
+        var isPublic =
+            path.StartsWithSegments("/api/health") ||
+            path.StartsWithSegments("/api/version") ||
+            path.StartsWithSegments("/api/auth/status") ||
+            path.StartsWithSegments("/api/auth/login") ||
+            path.StartsWithSegments("/api/auth/logout");
+
+        if (!isPublic)
+        {
+            var auth = context.RequestServices.GetRequiredService<AuthService>();
+            if (auth.IsEnabled && !auth.ValidateRequest(context))
+            {
+                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                context.Response.ContentType = "application/json";
+                await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Authentification requise.\"}");
+                return;
+            }
+        }
+    }
+
+    await next();
+});
+
 app.UseAuthorization();
 
 app.UseWebSockets(new WebSocketOptions
