@@ -353,6 +353,8 @@ public class DiscordAlertService : BackgroundService
         {
             var json = JsonSerializer.Serialize(config, JsonOptions);
             File.WriteAllText(_configPath, json);
+            if (OperatingSystem.IsLinux())
+                File.SetUnixFileMode(_configPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         }
         catch (Exception ex)
         {

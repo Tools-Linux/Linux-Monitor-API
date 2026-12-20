@@ -17,4 +17,14 @@ public class DiskController : ControllerBase
         var disk = await _disk.Get();
         return Ok(disk);
     }
+
+    [HttpGet("folders")]
+    public async Task<IActionResult> GetFolders([FromQuery] string? path = "/", [FromQuery] int limit = 15)
+    {
+        var (ok, error, data) = await _disk.GetLargestFoldersAsync(path, limit);
+        if (!ok)
+            return BadRequest(new { ok = false, message = error });
+
+        return Ok(data);
+    }
 }

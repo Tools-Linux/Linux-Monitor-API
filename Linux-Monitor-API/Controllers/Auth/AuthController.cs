@@ -29,7 +29,12 @@ public class AuthController : ControllerBase
     [HttpPost("login")]
     public IActionResult Login([FromBody] LoginRequest req)
     {
-        var (ok, message, token) = _auth.Authenticate(req.Username ?? "", req.Password ?? "");
+        var clientIp = GetClientIp();
+        var (ok, rateLimited, message, token) = _auth.Authenticate(req.Username ?? "", req.Password ?? "", clientIp);
+
+        if (rateLimited)
+            return StatusCode(StatusCodes.Status429TooManyRequests, new { ok = false, message });
+
         if (!ok)
             return Unauthorized(new { ok = false, message });
 
@@ -76,5 +81,14 @@ public class AuthController : ControllerBase
             username = _auth.Username,
             token
         });
+    }
+
+    private string GetClientIp()
+    {
+        var forwarded = HttpContext.Request.Headers["CF-Connecting-IP"].FirstOrDefault()
+                        ?? HttpContext.Request.Headers["X-Forwarded-For"].FirstOrDefault()?.Split(',')[0].Trim();
+        return !string.IsNullOrWhiteSpace(forwarded)
+            ? forwarded
+            : HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
     }
 }

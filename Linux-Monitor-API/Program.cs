@@ -49,7 +49,11 @@ builder.Services.AddCors(options =>
         }
         else
         {
-            policy.SetIsOriginAllowed(_ => true)
+            // Restrict cross-origin credentialed requests to local dev origins by default
+            // (same-origin deployments work without needing wildcard CORS)
+            policy.WithOrigins(
+                    "http://localhost:5173",
+                    "http://127.0.0.1:5173")
                 .AllowAnyHeader()
                 .AllowAnyMethod()
                 .AllowCredentials();
@@ -66,6 +70,7 @@ builder.Services.AddSingleton<LogsServices>();
 builder.Services.AddSingleton<ServicesManager>();
 builder.Services.AddSingleton<ProcessesServices>();
 builder.Services.AddSingleton<VersionService>();
+builder.Services.AddSingleton<SelfUpdateService>();
 builder.Services.AddSingleton<AuthService>();
 
 builder.Services.AddSingleton<DashboardWebSocket>();
@@ -85,8 +90,23 @@ builder.Services.AddSwaggerGen();
 
 var app = builder.Build();
 
-app.UseSwagger();
-app.UseSwaggerUI();
+var enableSwagger = app.Environment.IsDevelopment() ||
+                    string.Equals(Environment.GetEnvironmentVariable("ENABLE_SWAGGER"), "true", StringComparison.OrdinalIgnoreCase);
+if (enableSwagger)
+{
+    app.UseSwagger();
+    app.UseSwaggerUI();
+}
+
+// Security response headers
+app.Use(async (context, next) =>
+{
+    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+    context.Response.Headers["X-Frame-Options"] = "DENY";
+    context.Response.Headers["Referrer-Policy"] = "no-referrer";
+    context.Response.Headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()";
+    await next();
+});
 
 app.UseRouting();
 app.UseCors("Frontend");
@@ -100,11 +120,12 @@ app.Use(async (context, next) =>
     if (isProtectedRoute)
     {
         var isPublic =
-            path.StartsWithSegments("/api/health") ||
-            path.StartsWithSegments("/api/version") ||
-            path.StartsWithSegments("/api/auth/status") ||
-            path.StartsWithSegments("/api/auth/login") ||
-            path.StartsWithSegments("/api/auth/logout");
+            path.Equals("/api/health", StringComparison.OrdinalIgnoreCase) ||
+            (path.Equals("/api/version", StringComparison.OrdinalIgnoreCase) &&
+             HttpMethods.IsGet(context.Request.Method)) ||
+            path.Equals("/api/auth/status", StringComparison.OrdinalIgnoreCase) ||
+            path.Equals("/api/auth/login", StringComparison.OrdinalIgnoreCase) ||
+            path.Equals("/api/auth/logout", StringComparison.OrdinalIgnoreCase);
 
         if (!isPublic)
         {

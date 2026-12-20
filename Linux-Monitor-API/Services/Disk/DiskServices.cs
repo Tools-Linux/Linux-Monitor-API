@@ -2,12 +2,19 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Linux_Monitor_API.Models.Disk;
 
 namespace Linux_Monitor_API.Services.Disk;
 
 public class DiskServices
 {
+    private static readonly Regex SafeBlockDevice = new(@"^/dev/[a-zA-Z0-9_-]+$", RegexOptions.Compiled);
+    private static readonly HashSet<string> VirtualDirs = new(StringComparer.Ordinal)
+    {
+        "/proc", "/sys", "/dev", "/run"
+    };
+
     private static readonly HashSet<string> IgnoredFsTypes = new(StringComparer.OrdinalIgnoreCase)
     {
         "tmpfs", "devtmpfs", "squashfs", "proc", "sysfs", "cgroup", "cgroup2",
@@ -212,7 +219,10 @@ public class DiskServices
     {
         try
         {
-            var output = Run("smartctl", $"-j -H -A {devicePath}");
+            if (!SafeBlockDevice.IsMatch(devicePath))
+                throw new ArgumentException("Invalid block device path.");
+
+            var output = RunArgs("smartctl", ["-j", "-H", "-A", devicePath]);
             if (!string.IsNullOrWhiteSpace(output))
             {
                 using var doc = JsonDocument.Parse(output);
@@ -428,6 +438,170 @@ public class DiskServices
         if (name.StartsWith("nvme", StringComparison.Ordinal) && pIdx > 0 && name[(pIdx + 1)..].All(char.IsDigit))
             return name[..pIdx];
         return name.TrimEnd('0', '1', '2', '3', '4', '5', '6', '7', '8', '9');
+    }
+
+    public async Task<(bool Ok, string? Error, DiskFoldersSnapshot? Data)> GetLargestFoldersAsync(
+        string? requestedPath,
+        int limit = 15)
+    {
+        limit = Math.Clamp(limit, 5, 50);
+
+        var rawPath = string.IsNullOrWhiteSpace(requestedPath) ? "/" : requestedPath.Trim();
+        if (rawPath.Contains('\0') || !rawPath.StartsWith('/'))
+            return (false, "Chemin invalide : un chemin absolu est requis.", null);
+
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(rawPath);
+        }
+        catch
+        {
+            return (false, "Chemin de dossier invalide.", null);
+        }
+
+        if (!Directory.Exists(fullPath))
+            return (false, $"Le dossier « {fullPath} » n'existe pas.", null);
+
+        if (VirtualDirs.Contains(fullPath))
+            return (false, $"Le répertoire système virtuel « {fullPath} » ne peut pas être analysé.", null);
+
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "du",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add("-x");
+            psi.ArgumentList.Add("-B1");
+            psi.ArgumentList.Add("--max-depth=1");
+            if (fullPath == "/")
+            {
+                psi.ArgumentList.Add("--exclude=/proc");
+                psi.ArgumentList.Add("--exclude=/sys");
+                psi.ArgumentList.Add("--exclude=/dev");
+                psi.ArgumentList.Add("--exclude=/run");
+            }
+            psi.ArgumentList.Add(fullPath);
+
+            using var proc = Process.Start(psi);
+            if (proc == null)
+                return (false, "Impossible d'exécuter l'analyseur d'espace (du).", null);
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var outTask = proc.StandardOutput.ReadToEndAsync(cts.Token);
+            var errTask = proc.StandardError.ReadToEndAsync(cts.Token);
+
+            var timedOut = false;
+            try
+            {
+                await proc.WaitForExitAsync(cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                timedOut = true;
+                try { proc.Kill(entireProcessTree: true); } catch { }
+            }
+
+            string stdout = "";
+            try { stdout = await outTask; } catch { }
+            try { _ = await errTask; } catch { }
+
+            var normalizedTarget = fullPath.Length > 1 ? fullPath.TrimEnd('/') : "/";
+            long totalBytes = 0;
+            var entries = new List<(string Path, long Bytes)>();
+
+            foreach (var line in stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var tabIdx = line.IndexOf('\t');
+                if (tabIdx <= 0) continue;
+
+                var sizeStr = line[..tabIdx].Trim();
+                var entryPath = line[(tabIdx + 1)..].Trim();
+                if (!long.TryParse(sizeStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var bytes))
+                    continue;
+
+                var normEntry = entryPath.Length > 1 ? entryPath.TrimEnd('/') : "/";
+                if (string.Equals(normEntry, normalizedTarget, StringComparison.Ordinal))
+                {
+                    totalBytes = bytes;
+                    continue;
+                }
+
+                if (VirtualDirs.Contains(normEntry))
+                    continue;
+
+                entries.Add((normEntry, bytes));
+            }
+
+            if (totalBytes <= 0)
+                totalBytes = entries.Sum(e => e.Bytes);
+
+            var ordered = entries
+                .OrderByDescending(e => e.Bytes)
+                .Take(limit)
+                .Select(e => new DiskFolderEntry
+                {
+                    Name = Path.GetFileName(e.Path) is { Length: > 0 } name ? name : e.Path,
+                    Path = e.Path,
+                    SizeBytes = e.Bytes,
+                    SizeMB = Math.Round(e.Bytes / 1024.0 / 1024.0, 1),
+                    SizeGB = Math.Round(e.Bytes / 1024.0 / 1024.0 / 1024.0, 2),
+                    Percent = totalBytes > 0 ? Math.Round((double)e.Bytes / totalBytes * 100.0, 1) : 0
+                })
+                .ToList();
+
+            string? parentPath = null;
+            if (normalizedTarget != "/")
+            {
+                parentPath = Path.GetDirectoryName(normalizedTarget);
+                if (string.IsNullOrEmpty(parentPath)) parentPath = "/";
+            }
+
+            return (true, null, new DiskFoldersSnapshot
+            {
+                Path = normalizedTarget,
+                ParentPath = parentPath,
+                TotalBytes = totalBytes,
+                TotalGB = Math.Round(totalBytes / 1024.0 / 1024.0 / 1024.0, 2),
+                Truncated = timedOut || entries.Count > limit,
+                Folders = ordered
+            });
+        }
+        catch (Exception ex)
+        {
+            return (false, $"Erreur d'analyse : {ex.Message}", null);
+        }
+    }
+
+    private static string RunArgs(string cmd, string[] args)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = cmd,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            foreach (var a in args) psi.ArgumentList.Add(a);
+
+            using var p = Process.Start(psi);
+            if (p == null) return "";
+            var output = p.StandardOutput.ReadToEnd();
+            p.WaitForExit(3000);
+            return output;
+        }
+        catch
+        {
+            return "";
+        }
     }
 
     private static string Run(string cmd, string args)

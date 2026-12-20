@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -29,6 +30,8 @@ public class LoginRequest
 public class AuthService
 {
     public const string SessionCookieName = "lm_session";
+    private const int MaxFailedAttempts = 5;
+    private static readonly TimeSpan LockoutDuration = TimeSpan.FromMinutes(5);
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -39,6 +42,7 @@ public class AuthService
     private readonly object _lock = new();
     private readonly string _configPath;
     private AuthStoredConfig _config;
+    private readonly ConcurrentDictionary<string, (int Count, DateTimeOffset LockedUntil)> _attempts = new();
 
     public AuthService()
     {
@@ -47,6 +51,8 @@ public class AuthService
             dataDir = Path.Combine(AppContext.BaseDirectory, "data");
 
         Directory.CreateDirectory(dataDir);
+        TrySetRestrictiveDirPermissions(dataDir);
+
         _configPath = Path.Combine(dataDir, "auth.json");
         _config = LoadConfig();
     }
@@ -66,6 +72,16 @@ public class AuthService
         get { lock (_lock) return !string.IsNullOrEmpty(_config.PasswordHash); }
     }
 
+    public (bool Locked, int RemainingSeconds) CheckRateLimit(string clientIp)
+    {
+        if (_attempts.TryGetValue(clientIp, out var entry) && entry.LockedUntil > DateTimeOffset.UtcNow)
+        {
+            var secs = (int)Math.Ceiling((entry.LockedUntil - DateTimeOffset.UtcNow).TotalSeconds);
+            return (true, Math.Max(1, secs));
+        }
+        return (false, 0);
+    }
+
     public (bool Ok, string Message, string? Token) UpdateConfig(AuthConfigUpdateRequest req)
     {
         var username = string.IsNullOrWhiteSpace(req.Username) ? Username : req.Username.Trim();
@@ -73,13 +89,13 @@ public class AuthService
             return (false, "Le nom d'utilisateur doit contenir entre 2 et 64 caractères.", null);
 
         var hasNewPassword = !string.IsNullOrEmpty(req.Password);
-        if (hasNewPassword && req.Password!.Length < 4)
-            return (false, "Le mot de passe doit contenir au moins 4 caractères.", null);
+        if (hasNewPassword && req.Password!.Length < 8)
+            return (false, "Le mot de passe doit contenir au moins 8 caractères.", null);
 
         lock (_lock)
         {
             if (req.Enabled && !hasNewPassword && string.IsNullOrEmpty(_config.PasswordHash))
-                return (false, "Veuillez définir un mot de passe pour activer la page de connexion.", null);
+                return (false, "Veuillez définir un mot de passe (8 caractères minimum) pour activer la page de connexion.", null);
 
             _config.Enabled = req.Enabled;
             _config.Username = username;
@@ -89,7 +105,6 @@ public class AuthService
                 var saltBytes = RandomNumberGenerator.GetBytes(16);
                 _config.PasswordSalt = Convert.ToBase64String(saltBytes);
                 _config.PasswordHash = HashPassword(req.Password!, saltBytes);
-                // Rotate secret when password changes to invalidate older sessions
                 _config.SessionSecret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
             }
             else if (string.IsNullOrEmpty(_config.SessionSecret))
@@ -103,31 +118,58 @@ public class AuthService
         }
     }
 
-    public (bool Ok, string Message, string? Token) Authenticate(string username, string password)
+    public (bool Ok, bool RateLimited, string Message, string? Token) Authenticate(
+        string username,
+        string password,
+        string clientIp)
     {
+        var (locked, remaining) = CheckRateLimit(clientIp);
+        if (locked)
+        {
+            return (false, true, $"Trop de tentatives échouées. Réessayez dans {remaining}s.", null);
+        }
+
         lock (_lock)
         {
             if (!_config.Enabled)
-                return (true, "Authentification désactivée.", null);
+                return (true, false, "Authentification désactivée.", null);
 
-            if (!string.Equals(username.Trim(), _config.Username, StringComparison.Ordinal))
-                return (false, "Identifiant ou mot de passe incorrect.", null);
+            var validUser = string.Equals(username.Trim(), _config.Username, StringComparison.Ordinal);
+            var validPass = false;
 
-            if (string.IsNullOrEmpty(_config.PasswordHash) || string.IsNullOrEmpty(_config.PasswordSalt))
-                return (false, "Aucun mot de passe configuré.", null);
+            if (!string.IsNullOrEmpty(_config.PasswordHash) && !string.IsNullOrEmpty(_config.PasswordSalt))
+            {
+                var saltBytes = Convert.FromBase64String(_config.PasswordSalt);
+                var candidateHash = HashPassword(password, saltBytes);
+                var expectedBytes = Convert.FromBase64String(_config.PasswordHash);
+                var actualBytes = Convert.FromBase64String(candidateHash);
+                validPass = CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes);
+            }
 
-            var saltBytes = Convert.FromBase64String(_config.PasswordSalt);
-            var candidateHash = HashPassword(password, saltBytes);
+            if (!validUser || !validPass)
+            {
+                RecordFailedAttempt(clientIp);
+                return (false, false, "Identifiant ou mot de passe incorrect.", null);
+            }
 
-            var expectedBytes = Convert.FromBase64String(_config.PasswordHash);
-            var actualBytes = Convert.FromBase64String(candidateHash);
-
-            if (!CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes))
-                return (false, "Identifiant ou mot de passe incorrect.", null);
-
+            _attempts.TryRemove(clientIp, out _);
             var token = IssueTokenLocked(_config.Username);
-            return (true, "Connexion réussie.", token);
+            return (true, false, "Connexion réussie.", token);
         }
+    }
+
+    private void RecordFailedAttempt(string clientIp)
+    {
+        _attempts.AddOrUpdate(
+            clientIp,
+            _ => (1, DateTimeOffset.MinValue),
+            (_, prev) =>
+            {
+                var nextCount = prev.LockedUntil > DateTimeOffset.UtcNow ? prev.Count : prev.Count + 1;
+                if (nextCount >= MaxFailedAttempts)
+                    return (0, DateTimeOffset.UtcNow.Add(LockoutDuration));
+                return (nextCount, DateTimeOffset.MinValue);
+            });
     }
 
     public bool ValidateRequest(HttpContext context)
@@ -147,7 +189,8 @@ public class AuthService
             if (raw.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
                 token = raw[7..].Trim();
         }
-        else if (context.Request.Query.TryGetValue("token", out var qToken))
+        else if (context.WebSockets.IsWebSocketRequest &&
+                 context.Request.Query.TryGetValue("token", out var qToken))
         {
             token = qToken.ToString();
         }
@@ -256,6 +299,7 @@ public class AuthService
         {
             if (File.Exists(_configPath))
             {
+                TrySetRestrictiveFilePermissions(_configPath);
                 var parsed = JsonSerializer.Deserialize<AuthStoredConfig>(File.ReadAllText(_configPath), JsonOptions);
                 if (parsed != null)
                 {
@@ -280,10 +324,31 @@ public class AuthService
         try
         {
             File.WriteAllText(_configPath, JsonSerializer.Serialize(config, JsonOptions));
+            TrySetRestrictiveFilePermissions(_configPath);
         }
         catch (Exception ex)
         {
             Console.WriteLine($"Failed to save auth config: {ex.Message}");
         }
+    }
+
+    public static void TrySetRestrictiveFilePermissions(string path)
+    {
+        try
+        {
+            if (OperatingSystem.IsLinux())
+                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+        catch { }
+    }
+
+    public static void TrySetRestrictiveDirPermissions(string path)
+    {
+        try
+        {
+            if (OperatingSystem.IsLinux())
+                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        catch { }
     }
 }
