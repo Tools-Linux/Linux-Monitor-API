@@ -1,4 +1,5 @@
-﻿using System.Diagnostics;
+﻿using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using Linux_Monitor_API.Models.Disk;
@@ -18,6 +19,17 @@ public class DiskServices
     private Dictionary<string, (ulong ReadSectors, ulong WriteSectors)> _prevDiskStats = new();
     private DateTimeOffset _prevDiskStatsTime = DateTimeOffset.MinValue;
 
+    // Cache S.M.A.R.T. checks for 5 minutes so we don't spawn smartctl every 1.5s
+    private readonly ConcurrentDictionary<string, (DateTimeOffset CheckedAt, SmartHealthResult Result)> _smartCache = new();
+
+    private sealed record SmartHealthResult(
+        bool Reliable,
+        int? HealthPercent,
+        double? TempC,
+        string? Status,
+        string Source,
+        string? Note);
+
     public Task<DiskSnapshot> Get()
     {
         var snapshot = BuildSnapshot();
@@ -34,8 +46,6 @@ public class DiskServices
         var seenSources = new HashSet<string>(StringComparer.Ordinal);
         var seenBacking = new HashSet<(long Size, long Avail)>();
 
-        // Prefer real block devices over overlay when both reference the same underlying filesystem,
-        // except keep "/" first so root mount is always represented cleanly.
         var orderedMounts = mounts
             .OrderByDescending(m => m.Mount == "/")
             .ThenByDescending(m => m.Source.StartsWith("/dev/", StringComparison.Ordinal))
@@ -49,7 +59,6 @@ public class DiskServices
             if (m.SizeBytes <= 0)
                 continue;
 
-            // Skip virtual/bind mounts pointing to single files (e.g. /etc/resolv.conf, /etc/hosts)
             if (m.Mount.StartsWith("/etc/", StringComparison.Ordinal) ||
                 m.Mount.StartsWith("/proc", StringComparison.Ordinal) ||
                 m.Mount.StartsWith("/sys", StringComparison.Ordinal) ||
@@ -60,7 +69,6 @@ public class DiskServices
             if (!seenSources.Add(dedupeKey))
                 continue;
 
-            // Avoid double-counting container bind mounts backed by the exact same host volume
             if (!seenBacking.Add((m.SizeBytes, m.AvailBytes)))
                 continue;
 
@@ -90,8 +98,9 @@ public class DiskServices
             }
             else if (m.Source == "overlay" && ioRates.Count > 0)
             {
-                // Sum primary block device I/O for container root overlay
-                var primary = ioRates.FirstOrDefault(kv => !kv.Key.StartsWith("loop", StringComparison.Ordinal) && !kv.Key.StartsWith("sr", StringComparison.Ordinal));
+                var primary = ioRates.FirstOrDefault(kv =>
+                    !kv.Key.StartsWith("loop", StringComparison.Ordinal) &&
+                    !kv.Key.StartsWith("sr", StringComparison.Ordinal));
                 if (!string.IsNullOrEmpty(primary.Key))
                 {
                     readMBps = primary.Value.ReadMBps;
@@ -99,7 +108,18 @@ public class DiskServices
                 }
             }
 
-            var health = usagePct >= 90 ? "critical" : usagePct >= 80 ? "warn" : "ok";
+            // Try real S.M.A.R.T. health on physical block device, otherwise fall back to honest estimation
+            var smartDevice = m.Source.StartsWith("/dev/", StringComparison.Ordinal)
+                ? $"/dev/{baseDev}"
+                : null;
+            var smart = GetDiskHealth(smartDevice, usagePct);
+
+            var healthPercent = smart.HealthPercent ?? EstimateHealthFromUsage(usagePct);
+            var healthStatus = smart.Status ?? (healthPercent < 50 || usagePct >= 90
+                ? "critical"
+                : healthPercent < 80 || usagePct >= 80
+                    ? "warn"
+                    : "ok");
 
             snapshot.Disks.Add(new DiskInfo
             {
@@ -111,14 +131,17 @@ public class DiskServices
                 UsedGB = usedGb,
                 FreeGB = freeGb,
                 Usage = usagePct,
-                TempC = null,
+                TempC = smart.TempC,
                 ReadMBps = Math.Round(readMBps, 2),
                 WriteMBps = Math.Round(writeMBps, 2),
-                Health = health
+                Health = healthStatus,
+                HealthPercent = Math.Clamp(healthPercent, 0, 100),
+                HealthReliable = smart.Reliable,
+                HealthSource = smart.Source,
+                HealthNote = smart.Note
             });
         }
 
-        // Fallback to root "/" if filter removed everything
         if (snapshot.Disks.Count == 0 && mounts.Count > 0)
         {
             var root = mounts.Any(m => m.Mount == "/")
@@ -128,6 +151,7 @@ public class DiskServices
             var usedGb = Math.Round(root.UsedBytes / 1024d / 1024d / 1024d, 2);
             var freeGb = Math.Round(root.AvailBytes / 1024d / 1024d / 1024d, 2);
             var usagePct = sizeGb > 0 ? Math.Round((usedGb / sizeGb) * 100.0, 1) : 0;
+            var est = EstimateHealthFromUsage(usagePct);
 
             snapshot.Disks.Add(new DiskInfo
             {
@@ -139,7 +163,11 @@ public class DiskServices
                 UsedGB = usedGb,
                 FreeGB = freeGb,
                 Usage = usagePct,
-                Health = usagePct >= 90 ? "critical" : usagePct >= 80 ? "warn" : "ok"
+                Health = usagePct >= 90 ? "critical" : usagePct >= 80 ? "warn" : "ok",
+                HealthPercent = est,
+                HealthReliable = false,
+                HealthSource = "estimation",
+                HealthNote = "Données S.M.A.R.T. indisponibles : pourcentage estimé, non fiable à 100 %."
             });
         }
 
@@ -151,6 +179,145 @@ public class DiskServices
             : Math.Round((snapshot.UsedGb / snapshot.TotalGb) * 100.0, 1);
 
         return snapshot;
+    }
+
+    private SmartHealthResult GetDiskHealth(string? devicePath, double usagePct)
+    {
+        if (string.IsNullOrWhiteSpace(devicePath))
+        {
+            return new SmartHealthResult(
+                Reliable: false,
+                HealthPercent: EstimateHealthFromUsage(usagePct),
+                TempC: null,
+                Status: null,
+                Source: "estimation",
+                Note: "Volume virtuel/conteneur sans accès S.M.A.R.T. matériel — valeur estimée, non fiable à 100 %.");
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        if (_smartCache.TryGetValue(devicePath, out var cached) &&
+            (now - cached.CheckedAt) < TimeSpan.FromMinutes(5))
+        {
+            return cached.Result.Reliable
+                ? cached.Result
+                : cached.Result with { HealthPercent = EstimateHealthFromUsage(usagePct) };
+        }
+
+        var probe = ProbeSmartCtl(devicePath, usagePct);
+        _smartCache[devicePath] = (now, probe);
+        return probe;
+    }
+
+    private static SmartHealthResult ProbeSmartCtl(string devicePath, double usagePct)
+    {
+        try
+        {
+            var output = Run("smartctl", $"-j -H -A {devicePath}");
+            if (!string.IsNullOrWhiteSpace(output))
+            {
+                using var doc = JsonDocument.Parse(output);
+                var root = doc.RootElement;
+
+                bool? smartPassed = null;
+                if (root.TryGetProperty("smart_status", out var statusObj) &&
+                    statusObj.TryGetProperty("passed", out var passedProp) &&
+                    (passedProp.ValueKind == JsonValueKind.True || passedProp.ValueKind == JsonValueKind.False))
+                {
+                    smartPassed = passedProp.GetBoolean();
+                }
+
+                double? tempC = null;
+                if (root.TryGetProperty("temperature", out var tempObj) &&
+                    tempObj.TryGetProperty("current", out var curTemp) &&
+                    curTemp.TryGetDouble(out var tVal) && tVal > 0 && tVal < 120)
+                {
+                    tempC = Math.Round(tVal, 1);
+                }
+
+                // 1. NVMe percentage_used (0 = brand new, 100 = end of life)
+                if (root.TryGetProperty("nvme_smart_health_information_log", out var nvmeLog) &&
+                    nvmeLog.TryGetProperty("percentage_used", out var pctUsed) &&
+                    pctUsed.TryGetInt32(out var usedLife))
+                {
+                    var healthPct = Math.Clamp(100 - usedLife, 0, 100);
+                    if (smartPassed == false) healthPct = Math.Min(healthPct, 20);
+                    var st = healthPct < 50 ? "critical" : healthPct < 80 ? "warn" : "ok";
+                    return new SmartHealthResult(true, healthPct, tempC, st, "smartctl", null);
+                }
+
+                // 2. SATA / ATA wear attributes
+                if (root.TryGetProperty("ata_smart_attributes", out var ataObj) &&
+                    ataObj.TryGetProperty("table", out var table) &&
+                    table.ValueKind == JsonValueKind.Array)
+                {
+                    int? wearRemaining = null;
+                    int badSectors = 0;
+
+                    foreach (var attr in table.EnumerateArray())
+                    {
+                        var attrName = attr.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+                        var attrVal = attr.TryGetProperty("value", out var v) && v.TryGetInt32(out var iv) ? iv : -1;
+                        var rawVal = attr.TryGetProperty("raw", out var r) &&
+                                     r.TryGetProperty("value", out var rv) &&
+                                     rv.TryGetInt32(out var rInt)
+                            ? rInt
+                            : 0;
+
+                        if (attrName is "Media_Wearout_Indicator" or "Wear_Leveling_Count" or "Percent_Lifetime_Remain" or "SSD_Life_Left" or "Remaining_Lifetime_Perc"
+                            && attrVal is >= 0 and <= 100)
+                        {
+                            wearRemaining = attrVal;
+                        }
+                        else if (attrName is "Reallocated_Sector_Ct" or "Current_Pending_Sector" or "Offline_Uncorrectable" && rawVal > 0)
+                        {
+                            badSectors += rawVal;
+                        }
+                    }
+
+                    if (wearRemaining.HasValue)
+                    {
+                        var healthPct = Math.Clamp(wearRemaining.Value - Math.Min(badSectors * 5, 50), 0, 100);
+                        if (smartPassed == false) healthPct = Math.Min(healthPct, 20);
+                        var st = healthPct < 50 ? "critical" : healthPct < 80 ? "warn" : "ok";
+                        return new SmartHealthResult(true, healthPct, tempC, st, "smartctl", null);
+                    }
+
+                    if (smartPassed.HasValue)
+                    {
+                        var healthPct = smartPassed.Value
+                            ? Math.Clamp(100 - Math.Min(badSectors * 5, 60), 20, 100)
+                            : 15;
+                        var st = healthPct < 50 ? "critical" : healthPct < 80 ? "warn" : "ok";
+                        return new SmartHealthResult(true, healthPct, tempC, st, "smartctl", null);
+                    }
+                }
+
+                if (smartPassed.HasValue)
+                {
+                    var healthPct = smartPassed.Value ? 100 : 15;
+                    var st = smartPassed.Value ? "ok" : "critical";
+                    return new SmartHealthResult(true, healthPct, tempC, st, "smartctl", null);
+                }
+            }
+        }
+        catch { }
+
+        return new SmartHealthResult(
+            Reliable: false,
+            HealthPercent: EstimateHealthFromUsage(usagePct),
+            TempC: null,
+            Status: null,
+            Source: "estimation",
+            Note: "Données S.M.A.R.T. indisponibles (smartctl absent, disque virtuel ou permissions insuffisantes) — valeur estimée, non fiable à 100 %.");
+    }
+
+    private static int EstimateHealthFromUsage(double usagePct)
+    {
+        if (usagePct <= 75) return 98;
+        if (usagePct <= 85) return 88;
+        if (usagePct <= 92) return 72;
+        if (usagePct <= 97) return 55;
+        return 35;
     }
 
     private Dictionary<string, (double ReadMBps, double WriteMBps)> ReadDiskIoRates()
@@ -190,7 +357,6 @@ public class DiskServices
                                 var dRead = stat.ReadSectors >= prev.ReadSectors ? stat.ReadSectors - prev.ReadSectors : 0;
                                 var dWrite = stat.WriteSectors >= prev.WriteSectors ? stat.WriteSectors - prev.WriteSectors : 0;
 
-                                // 1 sector = 512 bytes
                                 var readMBps = (dRead * 512.0) / (1024.0 * 1024.0) / dt;
                                 var writeMBps = (dWrite * 512.0) / (1024.0 * 1024.0) / dt;
                                 rates[name] = (readMBps, writeMBps);
@@ -258,11 +424,9 @@ public class DiskServices
     private static string StripPartitionSuffix(string name)
     {
         if (string.IsNullOrEmpty(name)) return name;
-        // nvme0n1p1 -> nvme0n1
         var pIdx = name.LastIndexOf('p');
         if (name.StartsWith("nvme", StringComparison.Ordinal) && pIdx > 0 && name[(pIdx + 1)..].All(char.IsDigit))
             return name[..pIdx];
-        // sda1 -> sda
         return name.TrimEnd('0', '1', '2', '3', '4', '5', '6', '7', '8', '9');
     }
 
