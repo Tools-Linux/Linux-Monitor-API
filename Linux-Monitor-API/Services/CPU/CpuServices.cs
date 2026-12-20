@@ -124,17 +124,22 @@ public class CpuServices
         try
         {
             if (!File.Exists("/proc/cpuinfo")) return "Unknown";
-            foreach (var line in File.ReadLines("/proc/cpuinfo"))
-            {
-                if (line.StartsWith("model name", StringComparison.OrdinalIgnoreCase) ||
-                    line.StartsWith("Hardware", StringComparison.OrdinalIgnoreCase) ||
-                    line.StartsWith("Model", StringComparison.OrdinalIgnoreCase))
-                {
-                    var parts = line.Split(':', 2);
-                    if (parts.Length == 2 && !string.IsNullOrWhiteSpace(parts[1]))
-                        return parts[1].Trim();
-                }
-            }
+            var lines = File.ReadLines("/proc/cpuinfo").ToList();
+
+            var modelName = lines
+                .FirstOrDefault(l => l.StartsWith("model name", StringComparison.OrdinalIgnoreCase))
+                ?.Split(':', 2);
+            if (modelName is { Length: 2 } && !string.IsNullOrWhiteSpace(modelName[1]))
+                return modelName[1].Trim();
+
+            var fallback = lines
+                .FirstOrDefault(l =>
+                    l.StartsWith("Hardware", StringComparison.OrdinalIgnoreCase) ||
+                    l.StartsWith("Model\t", StringComparison.Ordinal) ||
+                    l.StartsWith("Model ", StringComparison.Ordinal))
+                ?.Split(':', 2);
+            if (fallback is { Length: 2 } && !string.IsNullOrWhiteSpace(fallback[1]))
+                return fallback[1].Trim();
         }
         catch { }
 
