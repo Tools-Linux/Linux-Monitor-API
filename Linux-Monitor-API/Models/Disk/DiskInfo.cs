@@ -31,3 +31,23 @@ public class DiskInfo
     public string HealthSource { get; set; } = "estimation";
     public string? HealthNote { get; set; }
 }
+
+public class DiskFolderEntry
+{
+    public string Name { get; set; } = "";
+    public string Path { get; set; } = "";
+    public long SizeBytes { get; set; }
+    public double SizeMB { get; set; }
+    public double SizeGB { get; set; }
+    public double Percent { get; set; }
+}
+
+public class DiskFoldersSnapshot
+{
+    public string Path { get; set; } = "/";
+    public string? ParentPath { get; set; }
+    public long TotalBytes { get; set; }
+    public double TotalGB { get; set; }
+    public bool Truncated { get; set; }
+    public List<DiskFolderEntry> Folders { get; set; } = [];
+}

@@ -6,7 +6,7 @@ namespace Linux_Monitor_API.Services.Services;
 
 public class ServicesManager
 {
-    private static readonly Regex SafeUnitName = new(@"^[a-zA-Z0-9@._:-]+$", RegexOptions.Compiled);
+    private static readonly Regex SafeUnitName = new(@"^[a-zA-Z0-9][a-zA-Z0-9@._:-]*$", RegexOptions.Compiled);
     private static readonly HashSet<string> AllowedActions = new(StringComparer.OrdinalIgnoreCase)
     {
         "start", "stop", "restart", "reload"
