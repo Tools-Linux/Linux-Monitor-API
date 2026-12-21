@@ -302,7 +302,30 @@ public class AccountsServices
         }
 
         var source = runAs == "root" ? "sudo" : $"sudo ({runAs})";
-        return new CommandEntry(time, source, message[(cmdIdx + 8)..].Trim(), order);
+        return new CommandEntry(time, source, CleanSudoCommand(message[(cmdIdx + 8)..]), order);
+    }
+
+    private static readonly string[] Shells = ["bash", "sh", "zsh", "dash", "fish"];
+
+    // sudo écrit le chemin complet : "/usr/bin/bash -c apt update" -> "apt update",
+    // "/usr/bin/apt update" -> "apt update", "/usr/bin/bash" (sudo -i / sudo -s) -> "bash"
+    private static string CleanSudoCommand(string raw)
+    {
+        var cmd = raw.Trim();
+        var space = cmd.IndexOf(' ');
+        var exe = space < 0 ? cmd : cmd[..space];
+        var args = space < 0 ? "" : cmd[(space + 1)..].TrimStart();
+
+        var name = exe.Contains('/') ? exe[(exe.LastIndexOf('/') + 1)..] : exe;
+        if (name.Length == 0) return cmd;
+
+        if (Shells.Contains(name) && args.StartsWith("-c "))
+        {
+            var inner = args[3..].Trim();
+            if (inner.Length > 0) return CleanSudoCommand(inner);
+        }
+
+        return args.Length > 0 ? $"{name} {args}" : name;
     }
 
     private static async Task<List<(DateTimeOffset Time, string Message)>> RunJournalctlAsync(IEnumerable<string> args)

@@ -69,6 +69,7 @@ builder.Services.AddSingleton<NetworkServices>();
 builder.Services.AddSingleton<InformationServices>();
 builder.Services.AddSingleton<LogsServices>();
 builder.Services.AddSingleton<AccountsServices>();
+builder.Services.AddSingleton<AccountCommandsWebsocket>();
 builder.Services.AddSingleton<ServicesManager>();
 builder.Services.AddSingleton<ProcessesServices>();
 builder.Services.AddSingleton<VersionService>();
@@ -181,6 +182,27 @@ app.Map("/ws/dashboard", async context =>
     var socket = await context.WebSockets.AcceptWebSocketAsync();
     var dashboard = context.RequestServices.GetRequiredService<DashboardWebSocket>();
     await dashboard.HandleAsync(socket, context.RequestAborted);
+});
+
+app.Map("/ws/accounts/{username}/commands", async context =>
+{
+    if (!context.WebSockets.IsWebSocketRequest)
+    {
+        context.Response.StatusCode = 400;
+        return;
+    }
+
+    var username = context.Request.RouteValues["username"]?.ToString() ?? "";
+    var account = context.RequestServices.GetRequiredService<AccountsServices>().FindAccount(username);
+    if (account == null)
+    {
+        context.Response.StatusCode = 404;
+        return;
+    }
+
+    var socket = await context.WebSockets.AcceptWebSocketAsync();
+    var commands = context.RequestServices.GetRequiredService<AccountCommandsWebsocket>();
+    await commands.HandleAsync(socket, account, context.RequestAborted);
 });
 
 app.Map("/ws/logs", async context =>
