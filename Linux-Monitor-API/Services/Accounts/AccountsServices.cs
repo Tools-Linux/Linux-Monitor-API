@@ -77,11 +77,12 @@ public class AccountsServices
             sources.AddRange(history.Select(h => h.Source).Distinct());
         }
 
-        var sudo = await ReadSudoCommandsAsync(account.Username, count);
+        var shellName = string.IsNullOrWhiteSpace(account.Shell) ? "shell" : Path.GetFileName(account.Shell);
+        var sudo = await ReadSudoCommandsAsync(account.Username, shellName, count);
         if (sudo.Count > 0)
         {
             entries.AddRange(sudo);
-            sources.Add("sudo");
+            if (!sources.Contains(shellName)) sources.Add(shellName);
         }
 
         // Tri par date (la plus récente en premier) puis par ordre dans le fichier ;
@@ -234,11 +235,11 @@ public class AccountsServices
     // --------------------------------------------------------------------------
     // Commandes sudo
     // --------------------------------------------------------------------------
-    private static async Task<List<CommandEntry>> ReadSudoCommandsAsync(string username, int count)
+    private static async Task<List<CommandEntry>> ReadSudoCommandsAsync(string username, string shellName, int count)
     {
         var fromJournal = await RunJournalctlAsync(["--no-pager", "--output=json", "-n", (count * 5).ToString(), "_COMM=sudo"]);
         var entries = fromJournal
-            .Select((e, i) => ToSudoEntry(e.Message, username, e.Time, i))
+            .Select((e, i) => ToSudoEntry(e.Message, username, shellName, e.Time, i))
             .Where(e => e != null)
             .Select(e => e!)
             .ToList();
@@ -257,7 +258,7 @@ public class AccountsServices
                     var idx = raw.IndexOf("sudo:", StringComparison.Ordinal);
                     if (idx < 0 || !raw.Contains("COMMAND=")) continue;
 
-                    var entry = ToSudoEntry(raw[(idx + 5)..], username, ParseSyslogTime(raw), order++);
+                    var entry = ToSudoEntry(raw[(idx + 5)..], username, shellName, ParseSyslogTime(raw), order++);
                     if (entry != null) entries.Add(entry);
                 }
             }
@@ -287,7 +288,7 @@ public class AccountsServices
     }
 
     // Format : "ubuntu : TTY=pts/0 ; PWD=/home/ubuntu ; USER=root ; COMMAND=/usr/bin/apt update"
-    private static CommandEntry? ToSudoEntry(string message, string username, DateTimeOffset? time, int order)
+    private static CommandEntry? ToSudoEntry(string message, string username, string shellName, DateTimeOffset? time, int order)
     {
         var colon = message.IndexOf(':');
         var cmdIdx = message.IndexOf("COMMAND=", StringComparison.Ordinal);
@@ -301,8 +302,9 @@ public class AccountsServices
             if (f.StartsWith("USER=")) runAs = f[5..].Trim();
         }
 
-        var source = runAs == "root" ? "sudo" : $"sudo ({runAs})";
-        return new CommandEntry(time, source, CleanSudoCommand(message[(cmdIdx + 8)..]), order);
+        // Affiché comme tapé dans le shell : "sudo apt update", "sudo -u postgres psql"
+        var prefix = runAs == "root" ? "sudo" : $"sudo -u {runAs}";
+        return new CommandEntry(time, shellName, $"{prefix} {CleanSudoCommand(message[(cmdIdx + 8)..])}", order);
     }
 
     private static readonly string[] Shells = ["bash", "sh", "zsh", "dash", "fish"];
