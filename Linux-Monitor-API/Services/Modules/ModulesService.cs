@@ -27,6 +27,12 @@ public class ModulesService
     private static readonly Regex SemverRegex = new(@"(\d+)\.(\d+)\.(\d+)", RegexOptions.Compiled);
     private static readonly Regex SafeGitRefRegex = new(@"^[a-zA-Z0-9._/-]+$", RegexOptions.Compiled);
 
+    // Git ne doit jamais attendre un login interactif
+    private static readonly Dictionary<string, string> GitEnv = new()
+    {
+        ["GIT_TERMINAL_PROMPT"] = "0",
+    };
+
     private readonly HttpClient _http;
     private readonly string _taskLogPath;
     private readonly object _taskLock = new();
@@ -338,7 +344,9 @@ public class ModulesService
 
     private async Task RunInstallOrUpdatePipelineAsync(bool isUpdate)
     {
-        // 1. Ensure build tools exist
+        // 1. Dépendances
+        var hasGit = await CommandExistsAsync("git");
+        var hasMake = await CommandExistsAsync("make");
         var hasCmake = await CommandExistsAsync("cmake");
         var hasGpp = await CommandExistsAsync("g++");
         var hasPkgConfig = await CommandExistsAsync("pkg-config");
@@ -347,68 +355,96 @@ public class ModulesService
         var hasNlohmann = File.Exists("/usr/include/nlohmann/json.hpp");
         var hasJq = await CommandExistsAsync("jq");
 
-        if (!hasCmake || !hasGpp || !hasPkgConfig || !hasCurlDev || !hasNlohmann || !hasJq)
+        if (!hasGit || !hasMake || !hasCmake || !hasGpp || !hasPkgConfig || !hasCurlDev || !hasNlohmann || !hasJq)
         {
-            AppendLog("[1/5] Installation des dépendances C++ (cmake, g++, libcurl, nlohmann-json, jq)...");
-            if (await CommandExistsAsync("apt-get"))
-            {
-                await RunLoggedAsync("apt-get", ["update", "-qq"], env: new() { ["DEBIAN_FRONTEND"] = "noninteractive" });
-                await RunLoggedAsync("apt-get", [
-                    "install", "-y", "-qq",
-                    "git", "cmake", "build-essential", "pkg-config",
-                    "libcurl4-openssl-dev", "nlohmann-json3-dev", "jq"
-                ], env: new() { ["DEBIAN_FRONTEND"] = "noninteractive" });
-            }
-            else
-            {
-                throw new InvalidOperationException("Dépendances C++ manquantes (cmake, g++, libcurl-dev, nlohmann-json) et apt-get indisponible.");
-            }
+            AppendLog("[1/5] Installation des dépendances (git, cmake, g++, make, libcurl, nlohmann-json, jq)...");
+            if (!await CommandExistsAsync("apt-get"))
+                throw new InvalidOperationException("Dépendances manquantes (git, cmake, g++, make, libcurl-dev, nlohmann-json) et apt-get indisponible.");
+
+            var aptEnv = new Dictionary<string, string> { ["DEBIAN_FRONTEND"] = "noninteractive" };
+            await RunLoggedAsync("apt-get", ["update", "-qq"], env: aptEnv);
+            await RunLoggedAsync("apt-get", [
+                "install", "-y", "-qq",
+                "git", "cmake", "build-essential", "pkg-config",
+                "libcurl4-openssl-dev", "nlohmann-json3-dev", "jq"
+            ], env: aptEnv);
         }
         else
         {
-            AppendLog("[1/5] Dépendances de compilation C++ déjà présentes.");
+            AppendLog("[1/5] Dépendances déjà présentes.");
         }
 
-        // 2. Fetch latest release tag from GitHub
+        // 2. Sources
         var latest = await FetchLatestReleaseAsync(forceRefresh: true);
-        var targetRef = !string.IsNullOrWhiteSpace(latest.Tag) && SafeGitRefRegex.IsMatch(latest.Tag)
+        var tag = !string.IsNullOrWhiteSpace(latest.Tag) && SafeGitRefRegex.IsMatch(latest.Tag)
             ? latest.Tag
-            : "master";
-        var isTag = !string.IsNullOrWhiteSpace(latest.Tag) && targetRef == latest.Tag;
+            : null;
 
-        AppendLog($"[2/5] Récupération des sources Tools-Linux/SSH-Monitor ({targetRef})...");
-        if (Directory.Exists(Path.Combine(SshMonitorSourceDir, ".git")))
-        {
-            await RunLoggedAsync("git", ["-C", SshMonitorSourceDir, "fetch", "--all", "--tags", "--force", "--prune"]);
-        }
+        if (tag != null)
+            AppendLog($"[2/5] Dernière release GitHub : {tag}");
         else
+            AppendLog("[2/5] [ATTENTION] Aucune release/tag récupéré via l'API GitHub " +
+                      "(pas de release, rate limit ou dépôt privé) → branche par défaut du dépôt.");
+
+        var hasRepo = Directory.Exists(Path.Combine(SshMonitorSourceDir, ".git"));
+        if (hasRepo)
+        {
+            try
+            {
+                await GitAsync("-C", SshMonitorSourceDir, "fetch", "origin", "--tags", "--force", "--prune");
+            }
+            catch
+            {
+                AppendLog("git fetch a échoué → suppression et nouveau clone.");
+                hasRepo = false;
+            }
+        }
+
+        if (!hasRepo)
         {
             if (Directory.Exists(SshMonitorSourceDir))
                 Directory.Delete(SshMonitorSourceDir, recursive: true);
-            await RunLoggedAsync("git", ["clone", $"{SshMonitorRepoUrl}.git", SshMonitorSourceDir]);
-            await RunLoggedAsync("git", ["-C", SshMonitorSourceDir, "fetch", "--tags", "--force"]);
+            await GitAsync("clone", $"{SshMonitorRepoUrl}.git", SshMonitorSourceDir);
+            await GitAsync("-C", SshMonitorSourceDir, "fetch", "--tags", "--force");
         }
 
-        if (isTag)
-            await RunLoggedAsync("git", ["-C", SshMonitorSourceDir, "checkout", "--force", $"tags/{targetRef}"]);
+        string targetRef;
+        if (tag != null)
+        {
+            await GitAsync("-C", SshMonitorSourceDir, "checkout", "--force", $"tags/{tag}");
+            targetRef = tag;
+        }
         else
         {
-            await RunLoggedAsync("git", ["-C", SshMonitorSourceDir, "checkout", "--force", "master"]);
-            await RunLoggedAsync("git", ["-C", SshMonitorSourceDir, "reset", "--hard", "origin/master"]);
+            // Détecte la vraie branche par défaut (main, master, ...)
+            await RunLoggedAsync("git", ["-c", "safe.directory=*", "-C", SshMonitorSourceDir,
+                "remote", "set-head", "origin", "--auto"], env: GitEnv, ignoreError: true);
+            var remoteBranch = await GitCaptureAsync("-C", SshMonitorSourceDir, "rev-parse", "--abbrev-ref", "origin/HEAD");
+            if (string.IsNullOrWhiteSpace(remoteBranch) || !SafeGitRefRegex.IsMatch(remoteBranch) || remoteBranch == "origin/HEAD")
+                remoteBranch = "origin/main";
+
+            var localBranch = remoteBranch.StartsWith("origin/") ? remoteBranch["origin/".Length..] : remoteBranch;
+            await GitAsync("-C", SshMonitorSourceDir, "checkout", "--force", "-B", localBranch, remoteBranch);
+            targetRef = localBranch;
         }
 
-        // 3. Compile with CMake
+        var commit = await GitCaptureAsync("-C", SshMonitorSourceDir, "rev-parse", "--short", "HEAD");
+        AppendLog($"Sources prêtes : {targetRef} @ {commit}");
+
+        // 3. Compilation (build propre à chaque fois)
         AppendLog("[3/5] Compilation de SSHMonitor (C++20)...");
         var buildDir = Path.Combine(SshMonitorSourceDir, "build");
+        if (Directory.Exists(buildDir))
+            Directory.Delete(buildDir, recursive: true);
         Directory.CreateDirectory(buildDir);
         await RunLoggedAsync("cmake", [".."], workingDir: buildDir);
         await RunLoggedAsync("make", ["-j2"], workingDir: buildDir);
 
         var builtBinary = Path.Combine(buildDir, "SSHMonitor");
         if (!File.Exists(builtBinary))
-            throw new FileNotFoundException("Binaire compilé SSHMonitor introuvable après compilation.");
+            throw new FileNotFoundException("Binaire SSHMonitor introuvable après compilation.");
 
-        // 4. Install binary, version.txt, CLI, preserve config.json
+        // 4. Installation
         AppendLog("[4/5] Installation dans /opt/ssh-monitor...");
         await StopServiceInternalAsync();
 
@@ -432,11 +468,14 @@ public class ModulesService
             AppendLog("Fichier config.json existant conservé.");
         }
 
+        // Le tag GitHub fait foi : sinon "MAJ dispo" reste affiché si version.txt n'a pas été bumpé
         var srcVersionFile = Path.Combine(SshMonitorSourceDir, "version.txt");
-        if (File.Exists(srcVersionFile))
+        if (tag != null)
+            File.WriteAllText(SshMonitorVersionPath, tag + "\n");
+        else if (File.Exists(srcVersionFile))
             File.Copy(srcVersionFile, SshMonitorVersionPath, overwrite: true);
-        else if (isTag)
-            File.WriteAllText(SshMonitorVersionPath, targetRef + "\n");
+        else
+            File.WriteAllText(SshMonitorVersionPath, $"{targetRef}-{commit}\n");
 
         var srcCli = Path.Combine(SshMonitorSourceDir, "sshmonitor");
         if (File.Exists(srcCli))
@@ -451,7 +490,7 @@ public class ModulesService
             }
         }
 
-        // 5. Configure and start service
+        // 5. Service
         AppendLog("[5/5] Démarrage du service ssh-monitor...");
         if (IsSystemdActive())
         {
@@ -848,8 +887,25 @@ WantedBy=multi-user.target
 
     private async Task<bool> CommandExistsAsync(string cmd)
     {
-        var (code, _, _) = await RunCaptureAsync("which", [cmd]);
-        return code == 0;
+        try
+        {
+            var (code, _, _) = await RunCaptureAsync("which", [cmd]);
+            return code == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    // Git sans prompt interactif et sans blocage "dubious ownership"
+    private Task GitAsync(params string[] args) =>
+        RunLoggedAsync("git", ["-c", "safe.directory=*", .. args], env: GitEnv);
+
+    private static async Task<string> GitCaptureAsync(params string[] args)
+    {
+        var (_, stdout, _) = await RunCaptureAsync("git", ["-c", "safe.directory=*", .. args], env: GitEnv);
+        return stdout.Trim();
     }
 
     private async Task RunLoggedAsync(
@@ -863,7 +919,7 @@ WantedBy=multi-user.target
         if (!string.IsNullOrWhiteSpace(stdout)) AppendLog(stdout.TrimEnd());
         if (!string.IsNullOrWhiteSpace(stderr)) AppendLog(stderr.TrimEnd());
         if (!ignoreError && code != 0)
-            throw new InvalidOperationException($"La commande '{fileName}' a échoué (code {code}).");
+            throw new InvalidOperationException($"La commande '{fileName} {string.Join(' ', args)}' a échoué (code {code}).");
     }
 
     private static async Task<(int Code, string Stdout, string Stderr)> RunCaptureAsync(
