@@ -151,6 +151,12 @@ public class DiscordAlertService : BackgroundService
             .ToList();
 
         var incomingDigest = incoming.DailyDigest ?? new DailyDigestConfig();
+        var digestTz = string.IsNullOrWhiteSpace(incomingDigest.TimeZone)
+            ? "Europe/Paris"
+            : incomingDigest.TimeZone.Trim();
+
+        if (digestTz.Length > 64 || !IsValidTimeZone(digestTz))
+            return (false, $"Fuseau horaire invalide : « {digestTz} ».", GetConfig());
 
         lock (_configLock)
         {
@@ -177,8 +183,9 @@ public class DiscordAlertService : BackgroundService
                 DailyDigest = new DailyDigestConfig
                 {
                     Enabled = incomingDigest.Enabled,
-                    HourUtc = Math.Clamp(incomingDigest.HourUtc, 0, 23),
-                    MinuteUtc = Math.Clamp(incomingDigest.MinuteUtc, 0, 59),
+                    TimeZone = digestTz,
+                    Hour = Math.Clamp(incomingDigest.Hour, 0, 23),
+                    Minute = Math.Clamp(incomingDigest.Minute, 0, 59),
                     LastSentDate = _config.DailyDigest?.LastSentDate
                 }
             };
@@ -360,7 +367,12 @@ public class DiscordAlertService : BackgroundService
                         new { name = "SSH-Monitor", value = sshField, inline = true },
                         new { name = "Sécurité & Audit (24h)", value = securitySummary, inline = true }
                     },
-                    footer = new { text = manual ? "Linux-Monitor • Envoi manuel du rapport quotidien" : "Linux-Monitor • Rapport quotidien automatique" },
+                    footer = new
+                    {
+                        text = manual
+                            ? $"Linux-Monitor • Rapport manuel ({cfg.DailyDigest.TimeZone})"
+                            : $"Linux-Monitor • Rapport quotidien ({cfg.DailyDigest.Hour:00}:{cfg.DailyDigest.Minute:00} {cfg.DailyDigest.TimeZone})"
+                    },
                     timestamp = DateTimeOffset.UtcNow.ToString("O")
                 }
             }
@@ -369,7 +381,8 @@ public class DiscordAlertService : BackgroundService
         var result = await PostToDiscordAsync(webhookUrl, payload, ct);
         if (result.Ok && !manual)
         {
-            var today = DateTimeOffset.UtcNow.ToString("yyyy-MM-dd");
+            var tz = ResolveTimeZone(cfg.DailyDigest.TimeZone);
+            var today = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, tz).ToString("yyyy-MM-dd");
             lock (_configLock)
             {
                 _config.DailyDigest.LastSentDate = today;
@@ -422,20 +435,21 @@ public class DiscordAlertService : BackgroundService
         if (!cfg.DailyDigest.Enabled || !IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl))
             return;
 
-        var now = DateTimeOffset.UtcNow;
-        var today = now.ToString("yyyy-MM-dd");
+        var tz = ResolveTimeZone(cfg.DailyDigest.TimeZone);
+        var localNow = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, tz);
+        var today = localNow.ToString("yyyy-MM-dd");
         if (string.Equals(cfg.DailyDigest.LastSentDate, today, StringComparison.Ordinal))
             return;
 
-        var scheduledMinutes = cfg.DailyDigest.HourUtc * 60 + cfg.DailyDigest.MinuteUtc;
-        var currentMinutes = now.Hour * 60 + now.Minute;
+        var scheduledMinutes = cfg.DailyDigest.Hour * 60 + cfg.DailyDigest.Minute;
+        var currentMinutes = localNow.Hour * 60 + localNow.Minute;
 
-        // Envoi dans une fenêtre de 10 min à partir de l'heure planifiée
+        // Envoi dans une fenêtre de 10 min à partir de l'heure locale planifiée
         if (currentMinutes >= scheduledMinutes && currentMinutes <= scheduledMinutes + 10)
         {
             var (ok, msg) = await SendDailyDigestAsync(manual: false, ct: ct);
             _auditService.Log("alerts", ok ? "info" : "warn", "daily_digest_auto", "system", "local",
-                $"Rapport quotidien Discord : {msg}", ok);
+                $"Rapport quotidien Discord ({cfg.DailyDigest.TimeZone}) : {msg}", ok);
         }
     }
 
@@ -593,6 +607,20 @@ public class DiscordAlertService : BackgroundService
         }
     }
 
+    public static bool IsValidTimeZone(string? tzId)
+    {
+        if (string.IsNullOrWhiteSpace(tzId)) return false;
+        if (tzId.Equals("UTC", StringComparison.OrdinalIgnoreCase)) return true;
+        return TimeZoneInfo.TryFindSystemTimeZoneById(tzId, out _);
+    }
+
+    public static TimeZoneInfo ResolveTimeZone(string? tzId)
+    {
+        if (!string.IsNullOrWhiteSpace(tzId) && TimeZoneInfo.TryFindSystemTimeZoneById(tzId, out var tz))
+            return tz;
+        return TimeZoneInfo.Utc;
+    }
+
     private static AlertConfig CloneConfig(AlertConfig src)
     {
         return new AlertConfig
@@ -627,8 +655,9 @@ public class DiscordAlertService : BackgroundService
             DailyDigest = new DailyDigestConfig
             {
                 Enabled = src.DailyDigest.Enabled,
-                HourUtc = src.DailyDigest.HourUtc,
-                MinuteUtc = src.DailyDigest.MinuteUtc,
+                TimeZone = string.IsNullOrWhiteSpace(src.DailyDigest.TimeZone) ? "Europe/Paris" : src.DailyDigest.TimeZone,
+                Hour = src.DailyDigest.Hour,
+                Minute = src.DailyDigest.Minute,
                 LastSentDate = src.DailyDigest.LastSentDate
             }
         };

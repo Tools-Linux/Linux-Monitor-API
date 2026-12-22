@@ -27,8 +27,9 @@ public class SetupDiscordPayload
     public bool MonitorAllAccounts { get; set; } = true;
     public List<string>? Accounts { get; set; }
     public bool DailyDigestEnabled { get; set; }
-    public int DailyDigestHourUtc { get; set; } = 8;
-    public int DailyDigestMinuteUtc { get; set; } = 0;
+    public string? DailyDigestTimeZone { get; set; }
+    public int DailyDigestHour { get; set; } = 8;
+    public int DailyDigestMinute { get; set; } = 0;
 }
 
 public class SetupCompleteRequest
@@ -173,8 +174,11 @@ public class SetupController : ControllerBase
                 DailyDigest = new DailyDigestConfig
                 {
                     Enabled = req.Discord.DailyDigestEnabled,
-                    HourUtc = req.Discord.DailyDigestHourUtc,
-                    MinuteUtc = req.Discord.DailyDigestMinuteUtc,
+                    TimeZone = string.IsNullOrWhiteSpace(req.Discord.DailyDigestTimeZone)
+                        ? current.DailyDigest.TimeZone
+                        : req.Discord.DailyDigestTimeZone.Trim(),
+                    Hour = req.Discord.DailyDigestHour,
+                    Minute = req.Discord.DailyDigestMinute,
                     LastSentDate = current.DailyDigest.LastSentDate
                 }
             };

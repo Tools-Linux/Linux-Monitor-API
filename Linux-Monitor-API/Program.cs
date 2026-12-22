@@ -199,7 +199,19 @@ if (!string.IsNullOrWhiteSpace(frontendDist) && Directory.Exists(frontendDist))
     var fileProvider = new PhysicalFileProvider(fullDistPath);
 
     app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = fileProvider });
-    app.UseStaticFiles(new StaticFileOptions { FileProvider = fileProvider });
+    app.UseStaticFiles(new StaticFileOptions
+    {
+        FileProvider = fileProvider,
+        OnPrepareResponse = ctx =>
+        {
+            if (ctx.File.Name.Equals("index.html", StringComparison.OrdinalIgnoreCase))
+            {
+                ctx.Context.Response.Headers["Cache-Control"] = "no-cache, no-store, must-revalidate";
+                ctx.Context.Response.Headers["Pragma"] = "no-cache";
+                ctx.Context.Response.Headers["Expires"] = "0";
+            }
+        }
+    });
 }
 
 app.Map("/ws/dashboard", async context =>
@@ -279,6 +291,7 @@ if (!string.IsNullOrWhiteSpace(frontendDist) && Directory.Exists(frontendDist))
                 return;
             }
 
+            context.Response.Headers["Cache-Control"] = "no-cache, no-store, must-revalidate";
             context.Response.ContentType = "text/html; charset=utf-8";
             await context.Response.SendFileAsync(indexFile);
         });

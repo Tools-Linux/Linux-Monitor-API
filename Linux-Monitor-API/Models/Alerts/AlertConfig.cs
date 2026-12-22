@@ -47,8 +47,9 @@ public class SensitiveCommandsConfig
 public class DailyDigestConfig
 {
     public bool Enabled { get; set; } = false;
-    public int HourUtc { get; set; } = 8;
-    public int MinuteUtc { get; set; } = 0;
+    public string TimeZone { get; set; } = "Europe/Paris";
+    public int Hour { get; set; } = 8;
+    public int Minute { get; set; } = 0;
     public string? LastSentDate { get; set; }
 }
 

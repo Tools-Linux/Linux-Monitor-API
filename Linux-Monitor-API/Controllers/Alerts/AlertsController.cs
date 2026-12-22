@@ -33,7 +33,7 @@ public class AlertsController : ControllerBase
         var (ok, message, saved) = _alertService.UpdateConfig(config);
         _audit.Log("alerts", ok ? "info" : "warn", "alerts_config_update",
             AuditService.GetActor(HttpContext, _auth), AuditService.GetClientIp(HttpContext),
-            $"Alertes Discord {(saved.Enabled ? "actives" : "inactives")}, commandes sensibles {(saved.SensitiveCommands.Enabled ? "actives" : "inactives")} ({saved.SensitiveCommands.Rules.Count} règles), rapport quotidien {(saved.DailyDigest.Enabled ? $"actif ({saved.DailyDigest.HourUtc:00}:{saved.DailyDigest.MinuteUtc:00} UTC)" : "inactif")}.",
+            $"Alertes Discord {(saved.Enabled ? "actives" : "inactives")}, commandes sensibles {(saved.SensitiveCommands.Enabled ? "actives" : "inactives")} ({saved.SensitiveCommands.Rules.Count} règles), rapport quotidien {(saved.DailyDigest.Enabled ? $"actif ({saved.DailyDigest.Hour:00}:{saved.DailyDigest.Minute:00} {saved.DailyDigest.TimeZone})" : "inactif")}.",
             ok);
 
         if (!ok)
