@@ -1,8 +1,11 @@
 using System.Text.Json;
 using Linux_Monitor_API.Services.Alerts;
+using Linux_Monitor_API.Services.Audit;
 using Linux_Monitor_API.Services.Auth;
 using Linux_Monitor_API.Services.CPU;
+using Linux_Monitor_API.Services.Database;
 using Linux_Monitor_API.Services.Disk;
+using Linux_Monitor_API.Services.History;
 using Linux_Monitor_API.Services.Information;
 using Linux_Monitor_API.Services.Logs;
 using Linux_Monitor_API.Services.Accounts;
@@ -11,8 +14,10 @@ using Linux_Monitor_API.Services.Modules;
 using Linux_Monitor_API.Services.Network;
 using Linux_Monitor_API.Services.Processes;
 using Linux_Monitor_API.Services.Services;
+using Linux_Monitor_API.Services.SystemUpdates;
 using Linux_Monitor_API.Services.Version;
 using Linux_Monitor_API.Websocket;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.Extensions.FileProviders;
 
 // Support SSH CLI check: dotnet Linux-Monitor-API.dll --version
@@ -63,6 +68,8 @@ builder.Services.AddCors(options =>
     });
 });
 
+builder.Services.AddSingleton<SqliteDb>();
+builder.Services.AddSingleton<AuditService>();
 builder.Services.AddSingleton<CpuServices>();
 builder.Services.AddSingleton<MemoryServices>();
 builder.Services.AddSingleton<DiskServices>();
@@ -77,6 +84,10 @@ builder.Services.AddSingleton<ModulesService>();
 builder.Services.AddSingleton<VersionService>();
 builder.Services.AddSingleton<SelfUpdateService>();
 builder.Services.AddSingleton<AuthService>();
+builder.Services.AddSingleton<SystemUpdatesService>();
+
+builder.Services.AddSingleton<MetricsHistoryService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<MetricsHistoryService>());
 
 builder.Services.AddSingleton<DashboardWebSocket>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<DashboardWebSocket>());
@@ -90,6 +101,8 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<ServiceWebsocket>(
 builder.Services.AddSingleton<DiscordAlertService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<DiscordAlertService>());
 
+builder.Services.AddHostedService<SensitiveCommandMonitorService>();
+
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
@@ -102,6 +115,11 @@ if (enableSwagger)
     app.UseSwagger();
     app.UseSwaggerUI();
 }
+
+app.UseForwardedHeaders(new ForwardedHeadersOptions
+{
+    ForwardedHeaders = ForwardedHeaders.XForwardedProto | ForwardedHeaders.XForwardedFor
+});
 
 // Security response headers
 app.Use(async (context, next) =>

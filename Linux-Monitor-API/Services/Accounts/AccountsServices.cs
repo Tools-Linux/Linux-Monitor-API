@@ -8,6 +8,8 @@ namespace Linux_Monitor_API.Services.Accounts;
 
 public record AccountInfo(string Username, int Uid, string Home, string Shell, bool IsSystem);
 
+public record AccountCommandRecord(DateTimeOffset? Time, string Source, string Command, int Order);
+
 /// <summary>
 /// Comptes de la machine et historique des commandes exécutées par chaque compte
 /// (historique du shell : bash, zsh, fish ; et commandes lancées via sudo).
@@ -60,6 +62,28 @@ public class AccountsServices
     {
         if (string.IsNullOrWhiteSpace(username) || !UsernameRegex.IsMatch(username)) return null;
         return GetAccounts().FirstOrDefault(a => a.Username == username);
+    }
+
+    /// <summary>Retourne les commandes typées (utilisé par le moniteur de commandes sensibles).</summary>
+    public async Task<List<AccountCommandRecord>> GetCommandRecordsAsync(AccountInfo account, int count = 100)
+    {
+        count = Math.Clamp(count, 10, 1000);
+        var entries = new List<CommandEntry>();
+
+        var history = ReadShellHistories(account, count);
+        if (history.Count > 0) entries.AddRange(history);
+
+        var shellName = string.IsNullOrWhiteSpace(account.Shell) ? "shell" : Path.GetFileName(account.Shell);
+        var sudo = await ReadSudoCommandsAsync(account.Username, shellName, count);
+        if (sudo.Count > 0) entries.AddRange(sudo);
+
+        return entries
+            .OrderByDescending(e => e.SortTime.HasValue)
+            .ThenByDescending(e => e.SortTime)
+            .ThenByDescending(e => e.Order)
+            .Take(count)
+            .Select(e => new AccountCommandRecord(e.Time, e.Source, e.Command, e.Order))
+            .ToList();
     }
 
     /// <summary>Commandes exécutées par le compte, de la plus récente à la plus ancienne.</summary>

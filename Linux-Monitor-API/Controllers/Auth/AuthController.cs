@@ -1,3 +1,4 @@
+using Linux_Monitor_API.Services.Audit;
 using Linux_Monitor_API.Services.Auth;
 using Microsoft.AspNetCore.Mvc;
 
@@ -8,8 +9,13 @@ namespace Linux_Monitor_API.Controllers.Auth;
 public class AuthController : ControllerBase
 {
     private readonly AuthService _auth;
+    private readonly AuditService _audit;
 
-    public AuthController(AuthService auth) => _auth = auth;
+    public AuthController(AuthService auth, AuditService audit)
+    {
+        _auth = auth;
+        _audit = audit;
+    }
 
     [HttpGet("status")]
     public IActionResult Status()
@@ -29,17 +35,29 @@ public class AuthController : ControllerBase
     [HttpPost("login")]
     public IActionResult Login([FromBody] LoginRequest req)
     {
-        var clientIp = GetClientIp();
-        var (ok, rateLimited, message, token) = _auth.Authenticate(req.Username ?? "", req.Password ?? "", clientIp);
+        var clientIp = AuditService.GetClientIp(HttpContext);
+        var attemptedUser = (req.Username ?? "").Trim();
+        var (ok, rateLimited, message, token) = _auth.Authenticate(attemptedUser, req.Password ?? "", clientIp);
 
         if (rateLimited)
+        {
+            _audit.Log("auth", "critical", "login_rate_limited", attemptedUser, clientIp,
+                "Tentative de connexion bloquée par anti-brute-force (trop d'échecs).", success: false);
             return StatusCode(StatusCodes.Status429TooManyRequests, new { ok = false, message });
+        }
 
         if (!ok)
+        {
+            _audit.Log("auth", "warn", "login_failed", attemptedUser, clientIp,
+                $"Échec de connexion au panel pour l'identifiant « {attemptedUser} ».", success: false);
             return Unauthorized(new { ok = false, message });
+        }
 
         if (!string.IsNullOrEmpty(token))
             _auth.SetSessionCookie(HttpContext, token);
+
+        _audit.Log("auth", "info", "login_success", _auth.Username, clientIp,
+            "Connexion réussie au panel Linux-Monitor.", success: true);
 
         return Ok(new
         {
@@ -53,24 +71,37 @@ public class AuthController : ControllerBase
     [HttpPost("logout")]
     public IActionResult Logout()
     {
+        var clientIp = AuditService.GetClientIp(HttpContext);
+        var actor = AuditService.GetActor(HttpContext, _auth);
         _auth.ClearSessionCookie(HttpContext);
+        _audit.Log("auth", "info", "logout", actor, clientIp, "Déconnexion du panel.", success: true);
         return Ok(new { ok = true, message = "Déconnecté." });
     }
 
     [HttpPut("config")]
     public IActionResult UpdateConfig([FromBody] AuthConfigUpdateRequest req)
     {
+        var clientIp = AuditService.GetClientIp(HttpContext);
+        var actor = AuditService.GetActor(HttpContext, _auth);
+
         if (!_auth.ValidateRequest(HttpContext))
             return Unauthorized(new { ok = false, message = "Authentification requise." });
 
         var (ok, message, token) = _auth.UpdateConfig(req);
         if (!ok)
+        {
+            _audit.Log("auth", "warn", "auth_config_update", actor, clientIp, message, success: false);
             return BadRequest(new { ok = false, message });
+        }
 
         if (!string.IsNullOrEmpty(token))
             _auth.SetSessionCookie(HttpContext, token);
         else
             _auth.ClearSessionCookie(HttpContext);
+
+        _audit.Log("auth", req.Enabled ? "info" : "warn", "auth_config_update", _auth.Username, clientIp,
+            $"Page de connexion {(req.Enabled ? "activée" : "désactivée")} (utilisateur : {_auth.Username}{(!string.IsNullOrEmpty(req.Password) ? ", mot de passe modifié" : "")}).",
+            success: true);
 
         return Ok(new
         {
@@ -81,14 +112,5 @@ public class AuthController : ControllerBase
             username = _auth.Username,
             token
         });
-    }
-
-    private string GetClientIp()
-    {
-        var forwarded = HttpContext.Request.Headers["CF-Connecting-IP"].FirstOrDefault()
-                        ?? HttpContext.Request.Headers["X-Forwarded-For"].FirstOrDefault()?.Split(',')[0].Trim();
-        return !string.IsNullOrWhiteSpace(forwarded)
-            ? forwarded
-            : HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
     }
 }
