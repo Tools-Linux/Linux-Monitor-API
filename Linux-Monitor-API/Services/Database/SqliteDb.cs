@@ -75,6 +75,20 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 
 CREATE INDEX IF NOT EXISTS idx_audit_logs_ts ON audit_logs(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_cat_ts ON audit_logs(category, ts DESC);
+
+CREATE TABLE IF NOT EXISTS panel_sessions (
+    sid TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    ip TEXT NOT NULL,
+    user_agent TEXT NOT NULL,
+    device_label TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_panel_sessions_active ON panel_sessions(revoked, expires_at);
 ";
             cmd.ExecuteNonQuery();
 

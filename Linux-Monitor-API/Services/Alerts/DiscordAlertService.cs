@@ -237,6 +237,50 @@ public class DiscordAlertService : BackgroundService
         return await PostToDiscordAsync(webhookUrl, embed);
     }
 
+    public async Task<(bool Ok, string Message)> SendPowerActionEmbedAsync(
+        string action,
+        string actor,
+        string ip,
+        CancellationToken ct = default)
+    {
+        var cfg = GetConfig();
+        if (!IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl))
+            return (false, "Aucun webhook Discord configuré.");
+
+        var host = Environment.MachineName;
+        var isShutdown = action.Equals("shutdown", StringComparison.OrdinalIgnoreCase);
+        var title = isShutdown
+            ? $"[CRITIQUE] Arrêt du serveur déclenché — {host}"
+            : $"[ATTENTION] Redémarrage du serveur déclenché — {host}";
+        var desc = isShutdown
+            ? $"Un arrêt complet de **{host}** a été demandé depuis le panel Linux-Monitor."
+            : $"Un redémarrage de **{host}** a été demandé depuis le panel Linux-Monitor.";
+
+        var payload = new
+        {
+            username = "Linux-Monitor • Sécurité",
+            embeds = new[]
+            {
+                new
+                {
+                    title,
+                    description = desc,
+                    color = isShutdown ? 0xEF4444 : 0xF59E0B,
+                    fields = new object[]
+                    {
+                        new { name = "Action", value = isShutdown ? "Extinction (poweroff)" : "Redémarrage (reboot)", inline = true },
+                        new { name = "Administrateur", value = $"`{actor}`", inline = true },
+                        new { name = "Adresse IP", value = $"`{ip}`", inline = true }
+                    },
+                    footer = new { text = $"Linux-Monitor • Action d'alimentation ({host})" },
+                    timestamp = DateTimeOffset.UtcNow.ToString("O")
+                }
+            }
+        };
+
+        return await PostToDiscordAsync(cfg.DiscordWebhookUrl, payload, ct);
+    }
+
     public async Task<(bool Ok, string Message)> SendSensitiveCommandEmbedAsync(
         string username,
         string source,
@@ -342,7 +386,12 @@ public class DiscordAlertService : BackgroundService
             ? $"Actuel : **{mem.Usage:F1}%** ({mem.UsedGb:F1}/{mem.TotalGb:F1} GB)\nMoy. 24h : {stats24h.AvgMem:F1}% • Pic : **{stats24h.MaxMem:F1}%**"
             : $"Actuel : **{mem.Usage:F1}%** ({mem.UsedGb:F1}/{mem.TotalGb:F1} GB)";
 
+        var diskPrediction = _historyService.GetDiskPrediction(disk.Usage, disk.TotalGb, disk.UsedGb, disk.FreeGb);
         var diskSummary = $"**{disk.FreeGb:F1} GB libres** sur {disk.TotalGb:F1} GB ({disk.Usage:F1}% utilisé)";
+        if (diskPrediction.Status == "filling" && diskPrediction.DaysUntilFull.HasValue && diskPrediction.DaysUntilFull.Value <= 30)
+        {
+            diskSummary += $"\nPrédiction : plein dans **~{diskPrediction.DaysUntilFull.Value:F0} jour(s)** (+{diskPrediction.DailyGrowthGb:F2} GB/j)";
+        }
 
         var securitySummary = $"Échecs connexion panel (24h) : **{audit24h.FailedLogins}**\nCommandes sensibles (24h) : **{audit24h.SensitiveCommands}**\nActions services/modules : **{audit24h.ServiceActions + audit24h.ModuleActions}**";
 

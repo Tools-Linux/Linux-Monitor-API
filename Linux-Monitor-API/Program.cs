@@ -12,6 +12,7 @@ using Linux_Monitor_API.Services.Accounts;
 using Linux_Monitor_API.Services.Memory;
 using Linux_Monitor_API.Services.Modules;
 using Linux_Monitor_API.Services.Network;
+using Linux_Monitor_API.Services.Power;
 using Linux_Monitor_API.Services.Processes;
 using Linux_Monitor_API.Services.Services;
 using Linux_Monitor_API.Services.Setup;
@@ -103,6 +104,7 @@ builder.Services.AddSingleton<DiscordAlertService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<DiscordAlertService>());
 
 builder.Services.AddSingleton<SetupService>();
+builder.Services.AddSingleton<PowerService>();
 builder.Services.AddHostedService<SensitiveCommandMonitorService>();
 
 builder.Services.AddEndpointsApiExplorer();

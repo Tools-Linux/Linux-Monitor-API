@@ -40,6 +40,23 @@ public class MetricHistoryResponse
     public MetricHistoryStats Stats { get; set; } = new();
 }
 
+public class DiskPrediction
+{
+    public string Status { get; set; } = "insufficient_data"; // insufficient_data | stable | filling
+    public string Confidence { get; set; } = "low"; // low | medium | high
+    public double CurrentUsagePct { get; set; }
+    public double FreeGb { get; set; }
+    public double TotalGb { get; set; }
+    public double DailyGrowthPct { get; set; }
+    public double DailyGrowthGb { get; set; }
+    public double? DaysUntilFull { get; set; }
+    public double? DaysUntil90Pct { get; set; }
+    public string? PredictedFullDate { get; set; }
+    public double ObservationHours { get; set; }
+    public int SampleCount { get; set; }
+    public string Summary { get; set; } = "";
+}
+
 /// <summary>
 /// Collecte et conserve l'historique CPU/RAM/Disque/Réseau dans SQLite (rétention 31 jours).
 /// </summary>
@@ -206,6 +223,129 @@ ORDER BY bts ASC;";
         var sinceTs = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 86400L;
         using var conn = _db.OpenConnection();
         return QueryStatsSince(conn, sinceTs);
+    }
+
+    /// <summary>
+    /// Calcule la tendance d'occupation disque (régression linéaire sur 30j SQLite)
+    /// pour estimer dans combien de jours / sera saturé.
+    /// </summary>
+    public DiskPrediction GetDiskPrediction(double currentUsagePct, double totalGb, double usedGb, double freeGb)
+    {
+        var sinceTs = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 30L * 86400L;
+        var samples = new List<(long Ts, double DiskPct)>();
+
+        using (var conn = _db.OpenConnection())
+        using (var cmd = conn.CreateCommand())
+        {
+            // Regrouper par tranches de 15 min pour une tendance lissée et rapide
+            cmd.CommandText = @"
+SELECT (ts / 900) * 900 AS bts, AVG(disk)
+FROM metrics_history
+WHERE ts >= $since
+GROUP BY bts
+ORDER BY bts ASC;";
+            cmd.Parameters.AddWithValue("$since", sinceTs);
+
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+                samples.Add((reader.GetInt64(0), reader.GetDouble(1)));
+        }
+
+        var count = samples.Count;
+        var spanSeconds = count >= 2 ? samples[^1].Ts - samples[0].Ts : 0;
+        var obsHours = Math.Round(spanSeconds / 3600.0, 1);
+
+        if (count < 2 || spanSeconds < 3600)
+        {
+            var obsMinutes = Math.Max(0, (int)Math.Round(spanSeconds / 60.0));
+            return new DiskPrediction
+            {
+                Status = "insufficient_data",
+                Confidence = "low",
+                CurrentUsagePct = Math.Round(currentUsagePct, 1),
+                FreeGb = Math.Round(freeGb, 2),
+                TotalGb = Math.Round(totalGb, 2),
+                ObservationHours = obsHours,
+                SampleCount = count,
+                Summary = count == 0
+                    ? "Collecte SQLite en cours — la prédiction s'affichera après 1h de relevés."
+                    : $"Collecte en cours ({obsMinutes} min d'historique SQLite) — prédiction fiable disponible après 1h de relevés."
+            };
+        }
+
+        // Régression linéaire par moindres carrés : x = jours écoulés depuis le 1er relevé, y = disk %
+        var t0 = samples[0].Ts;
+        double sumX = 0, sumY = 0, sumXX = 0, sumXY = 0;
+        foreach (var s in samples)
+        {
+            var x = (s.Ts - t0) / 86400.0;
+            var y = s.DiskPct;
+            sumX += x;
+            sumY += y;
+            sumXX += x * x;
+            sumXY += x * y;
+        }
+
+        var denom = count * sumXX - sumX * sumX;
+        var slopePctPerDay = Math.Abs(denom) > 1e-12
+            ? (count * sumXY - sumX * sumY) / denom
+            : 0.0;
+
+        var dailyGrowthGb = totalGb > 0 ? (slopePctPerDay / 100.0) * totalGb : 0.0;
+        var confidence = obsHours >= 168 ? "high" : obsHours >= 24 ? "medium" : "low";
+
+        if (slopePctPerDay <= 0.01)
+        {
+            var trendWord = slopePctPerDay < -0.05 ? "en baisse" : "stable";
+            return new DiskPrediction
+            {
+                Status = "stable",
+                Confidence = confidence,
+                CurrentUsagePct = Math.Round(currentUsagePct, 1),
+                FreeGb = Math.Round(freeGb, 2),
+                TotalGb = Math.Round(totalGb, 2),
+                DailyGrowthPct = Math.Round(slopePctPerDay, 3),
+                DailyGrowthGb = Math.Round(dailyGrowthGb, 2),
+                ObservationHours = obsHours,
+                SampleCount = count,
+                Summary = $"Occupation disque {trendWord} sur les dernières {FormatObsWindow(obsHours)} ({Math.Round(dailyGrowthGb, 2):+0.00;-0.00;0.00} GB/jour). Aucune saturation prévue."
+            };
+        }
+
+        var remainingPct = Math.Max(0, 100.0 - currentUsagePct);
+        var daysUntilFull = Math.Min(3650.0, remainingPct / slopePctPerDay);
+        double? daysUntil90 = currentUsagePct < 90.0
+            ? Math.Round(Math.Min(3650.0, (90.0 - currentUsagePct) / slopePctPerDay), 1)
+            : 0;
+        var predictedFullDate = DateTimeOffset.UtcNow.AddDays(daysUntilFull);
+
+        var daysRounded = Math.Round(daysUntilFull, 1);
+        var summary = daysUntilFull >= 365
+            ? $"Croissance très lente (+{Math.Round(dailyGrowthGb, 2):F2} GB/jour) — plus d'un an d'autonomie estimée."
+            : $"À ce rythme (+{Math.Round(dailyGrowthGb, 2):F2} GB/jour, +{Math.Round(slopePctPerDay, 2):F2}%/jour), le disque sera plein dans ~{daysRounded:F0} jour(s) (vers le {predictedFullDate:dd/MM/yyyy}).";
+
+        return new DiskPrediction
+        {
+            Status = "filling",
+            Confidence = confidence,
+            CurrentUsagePct = Math.Round(currentUsagePct, 1),
+            FreeGb = Math.Round(freeGb, 2),
+            TotalGb = Math.Round(totalGb, 2),
+            DailyGrowthPct = Math.Round(slopePctPerDay, 3),
+            DailyGrowthGb = Math.Round(dailyGrowthGb, 2),
+            DaysUntilFull = daysRounded,
+            DaysUntil90Pct = daysUntil90,
+            PredictedFullDate = predictedFullDate.ToString("O"),
+            ObservationHours = obsHours,
+            SampleCount = count,
+            Summary = summary
+        };
+    }
+
+    private static string FormatObsWindow(double hours)
+    {
+        if (hours >= 48) return $"{Math.Round(hours / 24.0, 1):F1} jours";
+        return $"{hours:F1}h";
     }
 
     private static MetricHistoryStats QueryStatsSince(Microsoft.Data.Sqlite.SqliteConnection conn, long sinceTs)

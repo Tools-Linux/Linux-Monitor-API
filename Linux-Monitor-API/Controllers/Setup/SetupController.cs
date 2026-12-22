@@ -147,12 +147,13 @@ public class SetupController : ControllerBase
         string? issuedToken = null;
         if (req.Auth != null)
         {
+            var ua = HttpContext.Request.Headers.UserAgent.ToString();
             var (authOk, authMsg, token) = _auth.UpdateConfig(new AuthConfigUpdateRequest
             {
                 Enabled = req.Auth.Enabled,
                 Username = req.Auth.Username,
                 Password = req.Auth.Password
-            });
+            }, ip, ua);
 
             if (!authOk)
                 return BadRequest(new { ok = false, message = authMsg });

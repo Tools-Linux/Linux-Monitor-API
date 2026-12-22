@@ -36,8 +36,9 @@ public class AuthController : ControllerBase
     public IActionResult Login([FromBody] LoginRequest req)
     {
         var clientIp = AuditService.GetClientIp(HttpContext);
+        var ua = HttpContext.Request.Headers.UserAgent.ToString();
         var attemptedUser = (req.Username ?? "").Trim();
-        var (ok, rateLimited, message, token) = _auth.Authenticate(attemptedUser, req.Password ?? "", clientIp);
+        var (ok, rateLimited, message, token) = _auth.Authenticate(attemptedUser, req.Password ?? "", clientIp, ua);
 
         if (rateLimited)
         {
@@ -73,7 +74,7 @@ public class AuthController : ControllerBase
     {
         var clientIp = AuditService.GetClientIp(HttpContext);
         var actor = AuditService.GetActor(HttpContext, _auth);
-        _auth.ClearSessionCookie(HttpContext);
+        _auth.LogoutSession(HttpContext);
         _audit.Log("auth", "info", "logout", actor, clientIp, "Déconnexion du panel.", success: true);
         return Ok(new { ok = true, message = "Déconnecté." });
     }
@@ -82,12 +83,13 @@ public class AuthController : ControllerBase
     public IActionResult UpdateConfig([FromBody] AuthConfigUpdateRequest req)
     {
         var clientIp = AuditService.GetClientIp(HttpContext);
+        var ua = HttpContext.Request.Headers.UserAgent.ToString();
         var actor = AuditService.GetActor(HttpContext, _auth);
 
         if (!_auth.ValidateRequest(HttpContext))
             return Unauthorized(new { ok = false, message = "Authentification requise." });
 
-        var (ok, message, token) = _auth.UpdateConfig(req);
+        var (ok, message, token) = _auth.UpdateConfig(req, clientIp, ua);
         if (!ok)
         {
             _audit.Log("auth", "warn", "auth_config_update", actor, clientIp, message, success: false);
@@ -100,7 +102,7 @@ public class AuthController : ControllerBase
             _auth.ClearSessionCookie(HttpContext);
 
         _audit.Log("auth", req.Enabled ? "info" : "warn", "auth_config_update", _auth.Username, clientIp,
-            $"Page de connexion {(req.Enabled ? "activée" : "désactivée")} (utilisateur : {_auth.Username}{(!string.IsNullOrEmpty(req.Password) ? ", mot de passe modifié" : "")}).",
+            $"Page de connexion {(req.Enabled ? "activée" : "désactivée")} (utilisateur : {_auth.Username}{(!string.IsNullOrEmpty(req.Password) ? ", mot de passe modifié & sessions révoquées" : "")}).",
             success: true);
 
         return Ok(new
@@ -111,6 +113,61 @@ public class AuthController : ControllerBase
             hasPassword = _auth.HasPassword,
             username = _auth.Username,
             token
+        });
+    }
+
+    [HttpGet("sessions")]
+    public IActionResult GetSessions()
+    {
+        var sessions = _auth.GetActiveSessions(HttpContext);
+        return Ok(new
+        {
+            enabled = _auth.IsEnabled,
+            count = sessions.Count,
+            sessions
+        });
+    }
+
+    [HttpDelete("sessions/{sid}")]
+    public IActionResult RevokeSession(string sid)
+    {
+        var clientIp = AuditService.GetClientIp(HttpContext);
+        var actor = AuditService.GetActor(HttpContext, _auth);
+        var ok = _auth.RevokeSession(sid);
+
+        _audit.Log("auth", "warn", "session_revoked", actor, clientIp,
+            ok ? $"Session {sid} révoquée manuellement." : $"Échec de révocation de la session {sid}.", ok);
+
+        if (!ok)
+            return NotFound(new { ok = false, message = "Session introuvable ou déjà révoquée." });
+
+        return Ok(new { ok = true, message = "Session déconnectée." });
+    }
+
+    [HttpPost("sessions/revoke-all")]
+    public IActionResult RevokeAllSessions([FromBody] RevokeAllSessionsRequest? req)
+    {
+        var keepCurrent = req?.KeepCurrent ?? false;
+        var clientIp = AuditService.GetClientIp(HttpContext);
+        var actor = AuditService.GetActor(HttpContext, _auth);
+
+        var (revokedCount, newToken) = _auth.RevokeAllSessions(keepCurrent, HttpContext);
+
+        _audit.Log("auth", "critical", "sessions_revoked_all", actor, clientIp,
+            keepCurrent
+                ? $"Secret de session régénéré : toutes les autres sessions ont été déconnectées ({revokedCount} révoquée(s))."
+                : $"Secret de session régénéré : TOUTES les sessions ont été déconnectées instantanément ({revokedCount} révoquée(s)).",
+            success: true);
+
+        return Ok(new
+        {
+            ok = true,
+            revokedCount,
+            keepCurrent,
+            token = newToken,
+            message = keepCurrent
+                ? "Toutes les autres sessions ont été déconnectées."
+                : "Toutes les sessions ont été révoquées instantanément."
         });
     }
 }
