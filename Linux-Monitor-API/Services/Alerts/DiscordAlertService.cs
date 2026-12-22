@@ -567,8 +567,8 @@ public class DiscordAlertService : BackgroundService
     public static bool TryValidateSafeRegex(string pattern, out string error)
     {
         error = "";
-        // Protection anti-ReDoS basique contre quantificateurs imbriqués évidents
-        if (Regex.IsMatch(pattern, @"\([^)]*[+*][^)]*\)[+*]"))
+        // Protection anti-ReDoS contre les quantificateurs imbriqués catastrophiques (ex: (a+)+, (.*)+)
+        if (Regex.IsMatch(pattern, @"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*]"))
         {
             error = "quantificateur imbriqué dangereux (protection anti-ReDoS)";
             return false;
@@ -578,7 +578,13 @@ public class DiscordAlertService : BackgroundService
         {
             var rx = new Regex(pattern, RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(100));
             _ = rx.IsMatch("sudo ls -la /tmp");
+            _ = rx.IsMatch(new string('a', 32) + "!");
             return true;
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            error = "expression trop lente / risque ReDoS (timeout 100ms dépassé)";
+            return false;
         }
         catch (Exception ex)
         {
@@ -642,6 +648,18 @@ public class DiscordAlertService : BackgroundService
                     parsed.SensitiveCommands ??= new SensitiveCommandsConfig();
                     if (parsed.SensitiveCommands.Rules == null || parsed.SensitiveCommands.Rules.Count == 0)
                         parsed.SensitiveCommands.Rules = SensitiveCommandsConfig.CreateDefaultRules();
+                    else
+                    {
+                        // Auto-migration de l'ancien motif par défaut chmod-777 si déjà persisté
+                        foreach (var rule in parsed.SensitiveCommands.Rules)
+                        {
+                            if (rule.Id == "chmod-777" &&
+                                rule.Pattern == @"\bchmod\s+(-[a-zA-Z]+\s+)*(0?777|a\+rwx)\b")
+                            {
+                                rule.Pattern = @"\bchmod\s+(?:-[a-zA-Z]{1,6}\s+){0,3}(0?777|a\+rwx)\b";
+                            }
+                        }
+                    }
                     parsed.SensitiveCommands.Accounts ??= [];
                     parsed.DailyDigest ??= new DailyDigestConfig();
                     return parsed;

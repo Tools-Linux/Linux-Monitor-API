@@ -34,7 +34,7 @@ public class SensitiveCommandsConfig
         new() { Id = "passwd", Name = "Changement mot de passe (passwd / chpasswd)", Category = "Comptes & Droits", Pattern = @"\b(passwd|chpasswd)\b", Severity = "critical", Enabled = true, IsRegex = true },
         new() { Id = "user-mgmt", Name = "Gestion comptes (useradd / userdel / usermod)", Category = "Comptes & Droits", Pattern = @"\b(useradd|adduser|userdel|deluser|usermod)\b", Severity = "warn", Enabled = true, IsRegex = true },
         new() { Id = "visudo", Name = "Modification sudoers (visudo)", Category = "Comptes & Droits", Pattern = @"\b(visudo|/etc/sudoers)\b", Severity = "critical", Enabled = true, IsRegex = true },
-        new() { Id = "chmod-777", Name = "Permissions ouvertes (chmod 777)", Category = "Comptes & Droits", Pattern = @"\bchmod\s+(-[a-zA-Z]+\s+)*(0?777|a\+rwx)\b", Severity = "warn", Enabled = true, IsRegex = true },
+        new() { Id = "chmod-777", Name = "Permissions ouvertes (chmod 777)", Category = "Comptes & Droits", Pattern = @"\bchmod\s+(?:-[a-zA-Z]{1,6}\s+){0,3}(0?777|a\+rwx)\b", Severity = "warn", Enabled = true, IsRegex = true },
         new() { Id = "sudo-su", Name = "Escalade shell root (sudo su / sudo -i)", Category = "Élévation", Pattern = @"\bsudo\s+(su\b|-i\b|-s\b|bash\b|sh\b)", Severity = "warn", Enabled = true, IsRegex = true },
         new() { Id = "ssh-keys", Name = "Modification clés SSH (authorized_keys)", Category = "Comptes & Droits", Pattern = "authorized_keys", Severity = "critical", Enabled = true, IsRegex = false },
         new() { Id = "curl-pipe-sh", Name = "Exécution distante (curl/wget | sh)", Category = "Réseau & Pare-feu", Pattern = @"\b(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba|z|da)?sh\b", Severity = "critical", Enabled = true, IsRegex = true },

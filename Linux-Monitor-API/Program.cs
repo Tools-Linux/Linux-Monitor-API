@@ -14,6 +14,7 @@ using Linux_Monitor_API.Services.Modules;
 using Linux_Monitor_API.Services.Network;
 using Linux_Monitor_API.Services.Processes;
 using Linux_Monitor_API.Services.Services;
+using Linux_Monitor_API.Services.Setup;
 using Linux_Monitor_API.Services.SystemUpdates;
 using Linux_Monitor_API.Services.Version;
 using Linux_Monitor_API.Websocket;
@@ -101,6 +102,7 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<ServiceWebsocket>(
 builder.Services.AddSingleton<DiscordAlertService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<DiscordAlertService>());
 
+builder.Services.AddSingleton<SetupService>();
 builder.Services.AddHostedService<SensitiveCommandMonitorService>();
 
 builder.Services.AddEndpointsApiExplorer();
@@ -148,12 +150,21 @@ app.Use(async (context, next) =>
              HttpMethods.IsGet(context.Request.Method)) ||
             path.Equals("/api/auth/status", StringComparison.OrdinalIgnoreCase) ||
             path.Equals("/api/auth/login", StringComparison.OrdinalIgnoreCase) ||
-            path.Equals("/api/auth/logout", StringComparison.OrdinalIgnoreCase);
+            path.Equals("/api/auth/logout", StringComparison.OrdinalIgnoreCase) ||
+            path.Equals("/api/setup/status", StringComparison.OrdinalIgnoreCase);
 
         if (!isPublic)
         {
             var auth = context.RequestServices.GetRequiredService<AuthService>();
-            if (auth.IsEnabled && !auth.ValidateRequest(context))
+            var setup = context.RequestServices.GetRequiredService<SetupService>();
+            var isFirstRunSetupRoute =
+                !setup.IsCompleted &&
+                !auth.IsEnabled &&
+                (path.Equals("/api/setup/complete", StringComparison.OrdinalIgnoreCase) ||
+                 path.Equals("/api/setup/skip", StringComparison.OrdinalIgnoreCase) ||
+                 path.Equals("/api/setup/test-webhook", StringComparison.OrdinalIgnoreCase));
+
+            if (!isFirstRunSetupRoute && auth.IsEnabled && !auth.ValidateRequest(context))
             {
                 context.Response.StatusCode = StatusCodes.Status401Unauthorized;
                 context.Response.ContentType = "application/json";
