@@ -71,20 +71,6 @@ public class SetupService
         }
     }
 
-    public void Reset()
-    {
-        lock (_lock)
-        {
-            _state = new SetupStoredState
-            {
-                Completed = false,
-                Skipped = false,
-                CompletedAt = null
-            };
-            SaveState(_state);
-        }
-    }
-
     private SetupStoredState LoadOrInferState(AuthService auth, DiscordAlertService alerts)
     {
         try

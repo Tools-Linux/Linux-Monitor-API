@@ -39,6 +39,12 @@ public class SetupCompleteRequest
     public bool InstallSshMonitor { get; set; }
 }
 
+/// <summary>
+/// Assistant de première configuration STRICTEMENT à usage unique :
+/// dès que le serveur est configuré (setup.completed == true ou auth activée),
+/// tous les endpoints d'écriture retournent 404 Not Found afin qu'aucune
+/// configuration ne puisse jamais être écrasée.
+/// </summary>
 [ApiController]
 [Route("api/setup")]
 public class SetupController : ControllerBase
@@ -69,11 +75,17 @@ public class SetupController : ControllerBase
         _version = version;
     }
 
+    private bool IsSetupStillOpen() => !_setup.IsCompleted && !_auth.IsEnabled;
+
     [HttpGet("status")]
     public async Task<IActionResult> GetStatus()
     {
-        var state = _setup.GetState();
-        var alertCfg = _alerts.GetConfig();
+        // Une fois configuré, on ne renvoie rien d'autre que completed: true
+        if (!IsSetupStillOpen())
+        {
+            return Ok(new { completed = true });
+        }
+
         var sshInstalled = System.IO.File.Exists("/opt/ssh-monitor/SSHMonitor") ||
                            System.IO.File.Exists("/opt/ssh-monitor/config.json");
 
@@ -91,16 +103,11 @@ public class SetupController : ControllerBase
 
         return Ok(new
         {
-            completed = state.Completed,
-            skipped = state.Skipped,
-            completedAt = state.CompletedAt,
+            completed = false,
             hostname,
             os,
             kernel,
             apiVersion = _version.ApiVersion,
-            authEnabled = _auth.IsEnabled,
-            hasPassword = _auth.HasPassword,
-            hasWebhook = DiscordAlertService.IsValidDiscordWebhookUrl(alertCfg.DiscordWebhookUrl),
             sshMonitorInstalled = sshInstalled
         });
     }
@@ -108,8 +115,8 @@ public class SetupController : ControllerBase
     [HttpPost("test-webhook")]
     public async Task<IActionResult> TestWebhook([FromBody] TestWebhookRequest req)
     {
-        if (!IsSetupRequestAuthorized())
-            return Unauthorized(new { ok = false, message = "Authentification requise." });
+        if (!IsSetupStillOpen())
+            return NotFound();
 
         var (ok, message) = await _alerts.SendTestEmbedAsync(req.DiscordWebhookUrl);
         return ok ? Ok(new { ok = true, message }) : BadRequest(new { ok = false, message });
@@ -118,8 +125,9 @@ public class SetupController : ControllerBase
     [HttpPost("complete")]
     public IActionResult Complete([FromBody] SetupCompleteRequest req)
     {
-        if (!IsSetupRequestAuthorized())
-            return Unauthorized(new { ok = false, message = "Authentification requise pour modifier la configuration." });
+        // Verrou définitif : une fois le setup terminé, l'endpoint n'existe plus (404)
+        if (!IsSetupStillOpen())
+            return NotFound();
 
         var ip = AuditService.GetClientIp(HttpContext);
 
@@ -129,6 +137,10 @@ public class SetupController : ControllerBase
             var url = (req.Discord.WebhookUrl ?? "").Trim();
             if (!string.IsNullOrEmpty(url) && !DiscordAlertService.IsValidDiscordWebhookUrl(url))
                 return BadRequest(new { ok = false, message = "URL de webhook Discord invalide." });
+
+            if (!string.IsNullOrWhiteSpace(req.Discord.DailyDigestTimeZone) &&
+                !DiscordAlertService.IsValidTimeZone(req.Discord.DailyDigestTimeZone.Trim()))
+                return BadRequest(new { ok = false, message = "Fuseau horaire invalide." });
         }
 
         // 2. Configuration Authentification / Page de connexion
@@ -205,13 +217,13 @@ public class SetupController : ControllerBase
 
         var actor = _auth.IsEnabled ? _auth.Username : "setup-wizard";
         _audit.Log("system", "info", "setup_completed", actor, ip,
-            $"Assistant de configuration terminé (auth={_auth.IsEnabled}, discord={req.Discord?.Enabled ?? false}, commandes_sensibles={req.Discord?.SensitiveCommandsEnabled ?? true}, digest={req.Discord?.DailyDigestEnabled ?? false}, ssh_monitor_install={req.InstallSshMonitor}).",
+            $"Configuration initiale terminée et verrouillée (auth={_auth.IsEnabled}, discord={req.Discord?.Enabled ?? false}, commandes_sensibles={req.Discord?.SensitiveCommandsEnabled ?? true}, digest={req.Discord?.DailyDigestEnabled ?? false}, ssh_monitor={req.InstallSshMonitor}).",
             success: true);
 
         return Ok(new
         {
             ok = true,
-            message = "Configuration initiale enregistrée avec succès !",
+            message = "Configuration initiale enregistrée et verrouillée.",
             token = issuedToken,
             authEnabled = _auth.IsEnabled,
             username = _auth.Username,
@@ -222,39 +234,14 @@ public class SetupController : ControllerBase
     [HttpPost("skip")]
     public IActionResult Skip()
     {
-        if (!IsSetupRequestAuthorized())
-            return Unauthorized(new { ok = false, message = "Authentification requise." });
+        if (!IsSetupStillOpen())
+            return NotFound();
 
         _setup.MarkCompleted(skipped: true);
         _audit.Log("system", "info", "setup_skipped",
-            AuditService.GetActor(HttpContext, _auth), AuditService.GetClientIp(HttpContext),
-            "Assistant de première configuration ignoré.", success: true);
+            "setup-wizard", AuditService.GetClientIp(HttpContext),
+            "Assistant de première configuration ignoré et verrouillé.", success: true);
 
-        return Ok(new { ok = true, message = "Assistant ignoré." });
-    }
-
-    [HttpPost("reset")]
-    public IActionResult Reset()
-    {
-        // Strictement protégé par session si auth activée
-        if (_auth.IsEnabled && !_auth.ValidateRequest(HttpContext))
-            return Unauthorized(new { ok = false, message = "Authentification requise." });
-
-        _setup.Reset();
-        _audit.Log("system", "warn", "setup_reset",
-            AuditService.GetActor(HttpContext, _auth), AuditService.GetClientIp(HttpContext),
-            "Assistant de configuration réinitialisé.", success: true);
-
-        return Ok(new { ok = true, message = "Assistant de configuration réinitialisé." });
-    }
-
-    private bool IsSetupRequestAuthorized()
-    {
-        // Premier démarrage non protégé -> autorisé sans session
-        if (!_setup.IsCompleted && !_auth.IsEnabled)
-            return true;
-
-        // Une fois configuré ou protégé -> session valide obligatoire
-        return !_auth.IsEnabled || _auth.ValidateRequest(HttpContext);
+        return Ok(new { ok = true, message = "Assistant ignoré et verrouillé." });
     }
 }

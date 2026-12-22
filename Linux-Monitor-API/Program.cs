@@ -157,14 +157,19 @@ app.Use(async (context, next) =>
         {
             var auth = context.RequestServices.GetRequiredService<AuthService>();
             var setup = context.RequestServices.GetRequiredService<SetupService>();
-            var isFirstRunSetupRoute =
-                !setup.IsCompleted &&
-                !auth.IsEnabled &&
-                (path.Equals("/api/setup/complete", StringComparison.OrdinalIgnoreCase) ||
-                 path.Equals("/api/setup/skip", StringComparison.OrdinalIgnoreCase) ||
-                 path.Equals("/api/setup/test-webhook", StringComparison.OrdinalIgnoreCase));
+            var isSetupActionRoute =
+                path.Equals("/api/setup/complete", StringComparison.OrdinalIgnoreCase) ||
+                path.Equals("/api/setup/skip", StringComparison.OrdinalIgnoreCase) ||
+                path.Equals("/api/setup/test-webhook", StringComparison.OrdinalIgnoreCase);
 
-            if (!isFirstRunSetupRoute && auth.IsEnabled && !auth.ValidateRequest(context))
+            // Une fois l'instance configurée, /api/setup/* n'existe plus (404)
+            if (isSetupActionRoute && (setup.IsCompleted || auth.IsEnabled))
+            {
+                context.Response.StatusCode = StatusCodes.Status404NotFound;
+                return;
+            }
+
+            if (!isSetupActionRoute && auth.IsEnabled && !auth.ValidateRequest(context))
             {
                 context.Response.StatusCode = StatusCodes.Status401Unauthorized;
                 context.Response.ContentType = "application/json";
