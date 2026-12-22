@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Linux_Monitor_API.Services.Database;
 
 namespace Linux_Monitor_API.Services.Auth;
 
@@ -27,6 +28,24 @@ public class LoginRequest
     public string Password { get; set; } = "";
 }
 
+public class RevokeAllSessionsRequest
+{
+    public bool KeepCurrent { get; set; } = false;
+}
+
+public class PanelSessionInfo
+{
+    public string Sid { get; set; } = "";
+    public string Username { get; set; } = "";
+    public string Ip { get; set; } = "";
+    public string UserAgent { get; set; } = "";
+    public string DeviceLabel { get; set; } = "";
+    public string CreatedAt { get; set; } = "";
+    public string LastSeen { get; set; } = "";
+    public string ExpiresAt { get; set; } = "";
+    public bool IsCurrent { get; set; }
+}
+
 public class AuthService
 {
     public const string SessionCookieName = "lm_session";
@@ -39,13 +58,17 @@ public class AuthService
         WriteIndented = true
     };
 
+    private readonly SqliteDb _db;
     private readonly object _lock = new();
     private readonly string _configPath;
     private AuthStoredConfig _config;
     private readonly ConcurrentDictionary<string, (int Count, DateTimeOffset LockedUntil)> _attempts = new();
+    private readonly ConcurrentDictionary<string, long> _lastSeenTouch = new(StringComparer.Ordinal);
 
-    public AuthService()
+    public AuthService(SqliteDb db)
     {
+        _db = db;
+
         var dataDir = Environment.GetEnvironmentVariable("DATA_DIR");
         if (string.IsNullOrWhiteSpace(dataDir))
             dataDir = Path.Combine(AppContext.BaseDirectory, "data");
@@ -82,7 +105,10 @@ public class AuthService
         return (false, 0);
     }
 
-    public (bool Ok, string Message, string? Token) UpdateConfig(AuthConfigUpdateRequest req)
+    public (bool Ok, string Message, string? Token) UpdateConfig(
+        AuthConfigUpdateRequest req,
+        string? clientIp = null,
+        string? userAgent = null)
     {
         var username = string.IsNullOrWhiteSpace(req.Username) ? Username : req.Username.Trim();
         if (username.Length < 2 || username.Length > 64)
@@ -106,6 +132,7 @@ public class AuthService
                 _config.PasswordSalt = Convert.ToBase64String(saltBytes);
                 _config.PasswordHash = HashPassword(req.Password!, saltBytes);
                 _config.SessionSecret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+                RevokeAllSessionsInDb();
             }
             else if (string.IsNullOrEmpty(_config.SessionSecret))
             {
@@ -113,7 +140,9 @@ public class AuthService
             }
 
             SaveConfig(_config);
-            var token = _config.Enabled ? IssueTokenLocked(_config.Username) : null;
+            var token = _config.Enabled
+                ? IssueSessionTokenLocked(_config.Username, clientIp ?? "panel", userAgent ?? "Navigateur")
+                : null;
             return (true, _config.Enabled ? "Page de connexion activée." : "Page de connexion désactivée.", token);
         }
     }
@@ -121,7 +150,8 @@ public class AuthService
     public (bool Ok, bool RateLimited, string Message, string? Token) Authenticate(
         string username,
         string password,
-        string clientIp)
+        string clientIp,
+        string? userAgent = null)
     {
         var (locked, remaining) = CheckRateLimit(clientIp);
         if (locked)
@@ -135,16 +165,7 @@ public class AuthService
                 return (true, false, "Authentification désactivée.", null);
 
             var validUser = string.Equals(username.Trim(), _config.Username, StringComparison.Ordinal);
-            var validPass = false;
-
-            if (!string.IsNullOrEmpty(_config.PasswordHash) && !string.IsNullOrEmpty(_config.PasswordSalt))
-            {
-                var saltBytes = Convert.FromBase64String(_config.PasswordSalt);
-                var candidateHash = HashPassword(password, saltBytes);
-                var expectedBytes = Convert.FromBase64String(_config.PasswordHash);
-                var actualBytes = Convert.FromBase64String(candidateHash);
-                validPass = CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes);
-            }
+            var validPass = VerifyPasswordLocked(password);
 
             if (!validUser || !validPass)
             {
@@ -153,9 +174,44 @@ public class AuthService
             }
 
             _attempts.TryRemove(clientIp, out _);
-            var token = IssueTokenLocked(_config.Username);
+            var token = IssueSessionTokenLocked(_config.Username, clientIp, userAgent ?? "");
             return (true, false, "Connexion réussie.", token);
         }
+    }
+
+    /// <summary>Vérifie uniquement le mot de passe admin (pour les actions critiques comme Reboot/Shutdown).</summary>
+    public (bool Ok, bool RateLimited, string Message) VerifyAdminPassword(string password, string clientIp)
+    {
+        var (locked, remaining) = CheckRateLimit(clientIp);
+        if (locked)
+            return (false, true, $"Trop de tentatives échouées. Réessayez dans {remaining}s.");
+
+        lock (_lock)
+        {
+            if (!_config.Enabled || string.IsNullOrEmpty(_config.PasswordHash))
+                return (false, false, "Activez d'abord la page de connexion pour effectuer cette action.");
+
+            if (!VerifyPasswordLocked(password))
+            {
+                RecordFailedAttempt(clientIp);
+                return (false, false, "Mot de passe administrateur incorrect.");
+            }
+
+            _attempts.TryRemove(clientIp, out _);
+            return (true, false, "Mot de passe vérifié.");
+        }
+    }
+
+    private bool VerifyPasswordLocked(string password)
+    {
+        if (string.IsNullOrEmpty(_config.PasswordHash) || string.IsNullOrEmpty(_config.PasswordSalt))
+            return false;
+
+        var saltBytes = Convert.FromBase64String(_config.PasswordSalt);
+        var candidateHash = HashPassword(password, saltBytes);
+        var expectedBytes = Convert.FromBase64String(_config.PasswordHash);
+        var actualBytes = Convert.FromBase64String(candidateHash);
+        return CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes);
     }
 
     private void RecordFailedAttempt(string clientIp)
@@ -176,34 +232,165 @@ public class AuthService
     {
         if (!IsEnabled) return true;
 
-        string? token = null;
+        var token = ExtractTokenFromContext(context);
+        if (string.IsNullOrWhiteSpace(token)) return false;
 
+        var (valid, sid) = ValidateTokenWithSid(token);
+        if (!valid) return false;
+
+        if (!string.IsNullOrEmpty(sid))
+        {
+            if (IsSessionRevoked(sid)) return false;
+            TouchSessionLastSeen(sid, GetClientIpFromContext(context));
+        }
+
+        return true;
+    }
+
+    public string? GetCurrentSessionId(HttpContext context)
+    {
+        var token = ExtractTokenFromContext(context);
+        if (string.IsNullOrWhiteSpace(token)) return null;
+        var (valid, sid) = ValidateTokenWithSid(token);
+        return valid ? sid : null;
+    }
+
+    public List<PanelSessionInfo> GetActiveSessions(HttpContext context)
+    {
+        var currentSid = GetCurrentSessionId(context);
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var list = new List<PanelSessionInfo>();
+
+        try
+        {
+            using var conn = _db.OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
+SELECT sid, username, ip, user_agent, device_label, created_at, last_seen, expires_at
+FROM panel_sessions
+WHERE revoked = 0 AND expires_at > $now
+ORDER BY last_seen DESC;";
+            cmd.Parameters.AddWithValue("$now", now);
+
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var sid = reader.GetString(0);
+                list.Add(new PanelSessionInfo
+                {
+                    Sid = sid,
+                    Username = reader.GetString(1),
+                    Ip = reader.GetString(2),
+                    UserAgent = reader.GetString(3),
+                    DeviceLabel = reader.GetString(4),
+                    CreatedAt = DateTimeOffset.FromUnixTimeSeconds(reader.GetInt64(5)).ToString("O"),
+                    LastSeen = DateTimeOffset.FromUnixTimeSeconds(reader.GetInt64(6)).ToString("O"),
+                    ExpiresAt = DateTimeOffset.FromUnixTimeSeconds(reader.GetInt64(7)).ToString("O"),
+                    IsCurrent = !string.IsNullOrEmpty(currentSid) && string.Equals(sid, currentSid, StringComparison.Ordinal)
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Failed to list panel sessions: {ex.Message}");
+        }
+
+        return list;
+    }
+
+    public bool RevokeSession(string sid)
+    {
+        if (string.IsNullOrWhiteSpace(sid) || sid.Length > 64) return false;
+        try
+        {
+            using var conn = _db.OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE panel_sessions SET revoked = 1 WHERE sid = $sid AND revoked = 0;";
+            cmd.Parameters.AddWithValue("$sid", sid.Trim());
+            var affected = cmd.ExecuteNonQuery();
+            _lastSeenTouch.TryRemove(sid.Trim(), out _);
+            return affected > 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Révoque instantanément toutes les sessions en régénérant le secret cryptographique HMAC.
+    /// Si keepCurrent == true, ré-émet une nouvelle session fraîche pour l'appareil courant.
+    /// </summary>
+    public (int RevokedCount, string? NewToken) RevokeAllSessions(bool keepCurrent, HttpContext context)
+    {
+        int count;
+        string? newToken = null;
+
+        lock (_lock)
+        {
+            // Rotation immédiate du secret de session -> invalide TOUS les tokens existants (même legacy)
+            _config.SessionSecret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+            SaveConfig(_config);
+
+            count = RevokeAllSessionsInDb();
+            _lastSeenTouch.Clear();
+
+            if (keepCurrent && _config.Enabled)
+            {
+                var ip = GetClientIpFromContext(context);
+                var ua = context.Request.Headers.UserAgent.ToString();
+                newToken = IssueSessionTokenLocked(_config.Username, ip, ua);
+                SetSessionCookie(context, newToken);
+            }
+            else
+            {
+                ClearSessionCookie(context);
+            }
+        }
+
+        return (count, newToken);
+    }
+
+    public void LogoutSession(HttpContext context)
+    {
+        var sid = GetCurrentSessionId(context);
+        if (!string.IsNullOrEmpty(sid))
+            RevokeSession(sid);
+        ClearSessionCookie(context);
+    }
+
+    private string? ExtractTokenFromContext(HttpContext context)
+    {
         if (context.Request.Cookies.TryGetValue(SessionCookieName, out var cookieToken) &&
             !string.IsNullOrWhiteSpace(cookieToken))
         {
-            token = cookieToken;
+            return cookieToken;
         }
-        else if (context.Request.Headers.TryGetValue("Authorization", out var authHeader))
+
+        if (context.Request.Headers.TryGetValue("Authorization", out var authHeader))
         {
             var raw = authHeader.ToString();
             if (raw.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
-                token = raw[7..].Trim();
-        }
-        else if (context.WebSockets.IsWebSocketRequest &&
-                 context.Request.Query.TryGetValue("token", out var qToken))
-        {
-            token = qToken.ToString();
+                return raw[7..].Trim();
         }
 
-        return !string.IsNullOrWhiteSpace(token) && ValidateToken(token);
+        if (context.WebSockets.IsWebSocketRequest &&
+            context.Request.Query.TryGetValue("token", out var qToken))
+        {
+            return qToken.ToString();
+        }
+
+        return null;
     }
 
-    public bool ValidateToken(string token)
+    public bool ValidateToken(string token) => ValidateTokenWithSid(token).Valid;
+
+    private (bool Valid, string? Sid) ValidateTokenWithSid(string token)
     {
         try
         {
             var parts = token.Split('.');
-            if (parts.Length != 2) return false;
+            if (parts.Length != 2) return (false, null);
 
             var payloadBytes = Base64UrlDecode(parts[0]);
             var sigBytes = Base64UrlDecode(parts[1]);
@@ -216,26 +403,28 @@ public class AuthService
                 expectedUser = _config.Username;
             }
 
-            if (string.IsNullOrEmpty(secret)) return false;
+            if (string.IsNullOrEmpty(secret)) return (false, null);
 
             using var hmac = new HMACSHA256(Convert.FromBase64String(secret));
             var computed = hmac.ComputeHash(payloadBytes);
             if (!CryptographicOperations.FixedTimeEquals(computed, sigBytes))
-                return false;
+                return (false, null);
 
             var payload = Encoding.UTF8.GetString(payloadBytes);
-            var sep = payload.LastIndexOf('|');
-            if (sep <= 0) return false;
+            var segs = payload.Split('|');
+            if (segs.Length < 2 || segs.Length > 3) return (false, null);
 
-            var user = payload[..sep];
-            if (!long.TryParse(payload[(sep + 1)..], out var expUnix)) return false;
-            if (!string.Equals(user, expectedUser, StringComparison.Ordinal)) return false;
+            var user = segs[0];
+            if (!long.TryParse(segs[1], out var expUnix)) return (false, null);
+            if (!string.Equals(user, expectedUser, StringComparison.Ordinal)) return (false, null);
+            if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() >= expUnix) return (false, null);
 
-            return DateTimeOffset.UtcNow.ToUnixTimeSeconds() < expUnix;
+            var sid = segs.Length == 3 ? segs[2] : null;
+            return (true, sid);
         }
         catch
         {
-            return false;
+            return (false, null);
         }
     }
 
@@ -259,17 +448,143 @@ public class AuthService
         context.Response.Cookies.Delete(SessionCookieName, new CookieOptions { Path = "/" });
     }
 
-    private string IssueTokenLocked(string username)
+    private string IssueSessionTokenLocked(string username, string ip, string userAgent)
     {
         if (string.IsNullOrEmpty(_config.SessionSecret))
             _config.SessionSecret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
 
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var exp = DateTimeOffset.UtcNow.AddDays(7).ToUnixTimeSeconds();
-        var payloadBytes = Encoding.UTF8.GetBytes($"{username}|{exp}");
+        var sid = Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant();
+
+        RecordSessionInDb(sid, username, ip, userAgent, now, exp);
+
+        var payloadBytes = Encoding.UTF8.GetBytes($"{username}|{exp}|{sid}");
         using var hmac = new HMACSHA256(Convert.FromBase64String(_config.SessionSecret));
         var sigBytes = hmac.ComputeHash(payloadBytes);
 
         return $"{Base64UrlEncode(payloadBytes)}.{Base64UrlEncode(sigBytes)}";
+    }
+
+    private void RecordSessionInDb(string sid, string username, string ip, string userAgent, long now, long exp)
+    {
+        try
+        {
+            var safeUa = string.IsNullOrWhiteSpace(userAgent) ? "Inconnu" : userAgent.Trim();
+            if (safeUa.Length > 220) safeUa = safeUa[..220];
+            var deviceLabel = ParseDeviceLabel(safeUa);
+
+            using var conn = _db.OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
+INSERT OR REPLACE INTO panel_sessions (sid, username, ip, user_agent, device_label, created_at, last_seen, expires_at, revoked)
+VALUES ($sid, $user, $ip, $ua, $dev, $now, $now, $exp, 0);";
+            cmd.Parameters.AddWithValue("$sid", sid);
+            cmd.Parameters.AddWithValue("$user", username);
+            cmd.Parameters.AddWithValue("$ip", string.IsNullOrWhiteSpace(ip) ? "unknown" : ip);
+            cmd.Parameters.AddWithValue("$ua", safeUa);
+            cmd.Parameters.AddWithValue("$dev", deviceLabel);
+            cmd.Parameters.AddWithValue("$now", now);
+            cmd.Parameters.AddWithValue("$exp", exp);
+            cmd.ExecuteNonQuery();
+
+            // Nettoyage des sessions expirées depuis > 30 jours
+            using var clean = conn.CreateCommand();
+            clean.CommandText = "DELETE FROM panel_sessions WHERE expires_at < $old;";
+            clean.Parameters.AddWithValue("$old", now - 30L * 86400);
+            clean.ExecuteNonQuery();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Failed to record session: {ex.Message}");
+        }
+    }
+
+    private bool IsSessionRevoked(string sid)
+    {
+        try
+        {
+            using var conn = _db.OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT revoked FROM panel_sessions WHERE sid = $sid LIMIT 1;";
+            cmd.Parameters.AddWithValue("$sid", sid);
+            var val = cmd.ExecuteScalar();
+            if (val == null || val == DBNull.Value) return true;
+            return Convert.ToInt32(val) == 1;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void TouchSessionLastSeen(string sid, string ip)
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (_lastSeenTouch.TryGetValue(sid, out var last) && (now - last) < 30)
+            return;
+        _lastSeenTouch[sid] = now;
+
+        try
+        {
+            using var conn = _db.OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE panel_sessions SET last_seen = $now, ip = $ip WHERE sid = $sid AND revoked = 0;";
+            cmd.Parameters.AddWithValue("$now", now);
+            cmd.Parameters.AddWithValue("$ip", ip);
+            cmd.Parameters.AddWithValue("$sid", sid);
+            cmd.ExecuteNonQuery();
+        }
+        catch { }
+    }
+
+    private int RevokeAllSessionsInDb()
+    {
+        try
+        {
+            using var conn = _db.OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE panel_sessions SET revoked = 1 WHERE revoked = 0;";
+            return cmd.ExecuteNonQuery();
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    private static string ParseDeviceLabel(string ua)
+    {
+        if (string.IsNullOrWhiteSpace(ua)) return "Navigateur inconnu";
+        var lower = ua.ToLowerInvariant();
+
+        if (lower.Contains("curl/")) return "CLI · curl";
+
+        string browser =
+            lower.Contains("edg/") ? "Edge" :
+            lower.Contains("opr/") || lower.Contains("opera") ? "Opera" :
+            lower.Contains("firefox/") ? "Firefox" :
+            lower.Contains("chrome/") || lower.Contains("crios/") ? "Chrome" :
+            lower.Contains("safari/") ? "Safari" : "Navigateur";
+
+        string os =
+            lower.Contains("iphone") ? "iPhone" :
+            lower.Contains("ipad") ? "iPad" :
+            lower.Contains("android") ? "Android" :
+            lower.Contains("windows") ? "Windows" :
+            lower.Contains("mac os x") || lower.Contains("macintosh") ? "macOS" :
+            lower.Contains("linux") ? "Linux" : "Appareil";
+
+        return $"{browser} · {os}";
+    }
+
+    private static string GetClientIpFromContext(HttpContext context)
+    {
+        var forwarded = context.Request.Headers["CF-Connecting-IP"].FirstOrDefault()
+                        ?? context.Request.Headers["X-Forwarded-For"].FirstOrDefault()?.Split(',')[0].Trim();
+        return !string.IsNullOrWhiteSpace(forwarded)
+            ? forwarded
+            : context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
     }
 
     private static string HashPassword(string password, byte[] salt)

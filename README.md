@@ -1,12 +1,63 @@
 # Linux-Monitor API
 
-API ASP.NET Core (.NET 8) de supervision temps réel pour serveurs Linux (REST + WebSockets), servant également le panel web **Linux-Monitor-Dashboard**, les alertes **Discord Webhook (Embed)**, l’authentification par page de connexion et le suivi des versions (`vX.Y.Z`).
+> **API ASP.NET Core (.NET 8) légère, temps réel et durcie pour superviser et administrer des serveurs Linux (REST + WebSockets + SQLite).**
+
+![.NET 8](https://img.shields.io/badge/.NET-8.0-512BD4?logo=dotnet&logoColor=white)
+![SQLite](https://img.shields.io/badge/Database-SQLite%20WAL-003B57?logo=sqlite&logoColor=white)
+![Linux](https://img.shields.io/badge/OS-Linux%20(x64%20%7C%20ARM64)-FCC624?logo=linux&logoColor=black)
+![Security](https://img.shields.io/badge/Security-PBKDF2%20%2B%20HMAC%20%2B%20Audit-10B981)
+
+**Linux-Monitor-API** collecte les métriques Linux directement depuis `/proc`, `/sys`, `systemd`, `journalctl`, `smartctl`, `ss` et `apt`, conserve l'historique et le journal d'audit dans une base **SQLite** locale sécurisée, envoie les alertes **Discord (Embed)** et héberge directement le panel web **[Linux-Monitor-Dashboard](https://github.com/Tools-Linux/Linux-Monitor-Dashboard)**.
+
+---
+
+## Sommaire
+
+- [Fonctionnalités principales](#fonctionnalités-principales)
+- [Compatibilité OS](#compatibilité-os)
+- [Installation, Mise à jour & Suppression (`install.sh`)](#installation-mise-à-jour--suppression-installsh)
+- [Variables d'environnement & Stockage](#variables-denvironnement--stockage)
+- [Sécurité](#sécurité)
+- [Référence API (REST & WebSockets)](#référence-api-rest--websockets)
+- [Développement & Build](#développement--build)
+
+---
+
+## Fonctionnalités principales
+
+- **Métriques temps réel (REST + WebSockets)** :
+  - **CPU** : charge globale & par cœur, fréquences moy./max, governor, topologie (sockets, cœurs physiques/logiques), cache L2/L3, virtualisation (`VT-x` / `AMD-V`), température, puissance RAPL (W), Load Average et répartition **User / System / I/O Wait / Steal**.
+  - **Mémoire RAM & Swap** : `/proc/meminfo` complet (Utilisée, Disponible, Page Cache, Buffers, Slab, Shmem, Dirty, Active/Inactive, `vm.swappiness`, HugePages).
+  - **Disques** : partitions montées, I/O lecture/écriture, santé **S.M.A.R.T.** (%) avec indicateur de fiabilité, **analyseur des plus gros dossiers** et **prédiction de saturation** par régression linéaire sur 30 jours SQLite.
+  - **Réseau** : interfaces, débits Rx/Tx, passerelle par défaut (`/proc/net/route`), **ports en écoute** (`ss -tulpnH` + repli natif `/proc/net` + mapping `/proc/[pid]/fd`) et **test Ping** sécurisé (ICMP + repli TCP).
+  - **Système** : services `systemd` (lecture & contrôle), processus actifs, journaux `journalctl`/syslog et historique des commandes par compte Linux (`bash`, `zsh`, `fish`, `sudo`).
+- **Base SQLite persistante (`monitor.db`, WAL, `chmod 600`)** :
+  - Historique des métriques sur **31 jours** (`1h`, `24h`, `7d`, `30d` avec agrégation SQL).
+  - **Journal d'audit** immuable en lecture seule côté API.
+  - Table `panel_sessions` pour le suivi et la révocation individuelle ou globale des sessions.
+- **Alertes Discord (Webhook Embed)** :
+  - Alertes seuils ressources (CPU, RAM, Disque, Température, services en échec) avec cooldown.
+  - **Surveillance des commandes sensibles** en arrière-plan (12 règles intégrées + règles personnalisées + masquage des secrets + protection anti-ReDoS).
+  - **Rapport quotidien (Daily Digest)** planifiable avec sélection du **fuseau horaire IANA** (`Europe/Paris`, `America/Toronto`, `UTC`, etc.) + déclenchement manuel.
+- **Administration sécurisée** :
+  - Détection et exécution de **`apt upgrade`** en direct (verrouillé si auth désactivée).
+  - Détection `/var/run/reboot-required` et actions **`reboot` / `shutdown`** (protégées par mot de passe admin + confirmation + audit + embed Discord).
+  - **Gestionnaire de modules Tools-Linux** (`SSH-Monitor` : install, update, uninstall, config, whitelist, contrôle service).
+  - **Assistant de premier démarrage** (`/api/setup/*`) strictement à usage unique, puis désactivé définitivement en `404`.
+  - Suivi des versions GitHub (`vX.Y.Z`) + mise à jour web en 1 clic (`SelfUpdateService`).
+
+---
+
+## Compatibilité OS
+
+- **Support complet (100 %)** : Debian 11/12/13, Ubuntu 20.04/22.04/24.04+, Proxmox VE, Raspberry Pi OS (64-bit) — architectures **x86_64** et **ARM64**.
+- **Support partiel** : Fedora / Rocky / AlmaLinux / RHEL (`dnf`), Arch Linux, conteneurs Docker/LXC (sans `systemd` ni `apt`, les replis natifs `/proc` prennent le relais).
 
 ---
 
 ## Installation, Mise à jour & Suppression (`install.sh`)
 
-Le script `install.sh` installe automatiquement **Linux-Monitor-API** et **Linux-Monitor-Dashboard** en se basant sur les dernières releases GitHub taguées (`vX.Y.Z`).
+Le script `install.sh` installe automatiquement **Linux-Monitor-API** et **Linux-Monitor-Dashboard** depuis les dernières releases GitHub taguées (`vX.Y.Z`).
 
 ### Menu interactif (3 options : Installer / Mise à jour / Supprimer)
 
@@ -14,10 +65,10 @@ Le script `install.sh` installe automatiquement **Linux-Monitor-API** et **Linux
 curl -fsSL https://raw.githubusercontent.com/Tools-Linux/Linux-Monitor-API/main/install.sh | sudo bash
 ```
 
-### Commandes directes (les 3 options)
+### Commandes directes
 
 ```bash
-# 1. Installer (dernière release latest vX.Y.Z)
+# 1. Installer (dernière release vX.Y.Z)
 curl -fsSL https://raw.githubusercontent.com/Tools-Linux/Linux-Monitor-API/main/install.sh | sudo bash -s -- --install
 
 # 2. Mettre à jour vers la dernière release vX.Y.Z (conserve /opt/linux-monitor/data)
@@ -33,38 +84,119 @@ Option de port personnalisé (défaut `5000`) :
 curl -fsSL https://raw.githubusercontent.com/Tools-Linux/Linux-Monitor-API/main/install.sh | sudo bash -s -- --install --port 8080
 ```
 
----
-
-## Vérifier la version en SSH
-
-Une fois installé :
+### Vérifier la version en SSH
 
 ```bash
 linux-monitor version
-```
-
-Ou directement avec le binaire `.NET` :
-
-```bash
+# ou directement :
 dotnet /opt/linux-monitor/publish/Linux-Monitor-API.dll --version
-```
-
-Exemple de sortie :
-```text
-Linux-Monitor API       : v1.0.0 (dernière: v1.0.0 — à jour)
-Linux-Monitor Dashboard : v1.0.0 (dernière: v1.0.0 — à jour)
 ```
 
 ---
 
-## Endpoints principaux
+## Variables d'environnement & Stockage
 
-| Type | Route | Description |
+| Variable | Défaut | Description |
 | --- | --- | --- |
-| REST | `GET /api/health` | État de santé et version de l’API |
-| REST | `GET /api/version?force=true` | Versions installées vs dernières releases GitHub (`vX.Y.Z`) |
-| REST | `GET /api/dashboard` | Snapshot complet (CPU, RAM, disques, réseau, processus, services) |
-| REST | `GET /api/cpu`, `/api/memory`, `/api/disk`, `/api/network`, `/api/information`, `/api/services`, `/api/processes`, `/api/logs`, `/api/gpu` | Métriques détaillées |
-| REST | `GET/PUT /api/alerts/config`, `POST /api/alerts/test` | Configuration et test du Webhook Discord (Embed) |
-| REST | `GET /api/auth/status`, `POST /api/auth/login`, `POST /api/auth/logout`, `PUT /api/auth/config` | Gestion de la page de connexion |
-| WS | `/ws/dashboard`, `/ws/services`, `/ws/logs` | Flux temps réel WebSocket |
+| `PORT` | `5000` | Port d'écoute HTTP (`0.0.0.0:$PORT`). |
+| `DATA_DIR` | `<app>/data` | Dossier persistant (`chmod 700`) contenant `monitor.db`, `auth.json`, `alerts.json` et `setup.json` (tous en `chmod 600`). |
+| `FRONTEND_DIST_PATH` | `<app>/wwwroot` | Chemin vers le dossier `dist/` compilé de `Linux-Monitor-Dashboard` (servi avec `Cache-Control: no-cache` sur `index.html`). |
+| `CORS_ORIGINS` | `localhost:5173` | Origines cross-origin autorisées (séparées par des virgules). Inutile en déploiement même-origine. |
+| `ENABLE_SWAGGER` | `false` (prod) | Mettre à `true` pour activer Swagger UI hors environnement Development. |
+
+---
+
+## Sécurité
+
+- **Authentification** : PBKDF2-SHA256 (100 000 itérations), tokens signés HMAC-SHA256, cookie `HttpOnly` + `SameSite=Lax` + `Secure` sous HTTPS/reverse-proxy (`ForwardedHeaders`), anti-brute-force (5 tentatives / 5 min par IP).
+- **Révocation instantanée** : `POST /api/auth/sessions/revoke-all` régénère une nouvelle clé HMAC de 32 octets aléatoires et invalide instantanément tous les tokens actifs.
+- **Verrouillage du setup** : une fois `setup.json` complété ou l'authentification activée, `POST /api/setup/*` retourne `404 Not Found` (aucun endpoint de reset exposé).
+- **Zéro shell injection / SQL injection** : utilisation exclusive de `ProcessStartInfo.ArgumentList`, requêtes SQLite paramétrées, validation stricte des noms de services, chemins dossiers, cibles `ping` (avec rate-limit par IP) et fuseaux horaires.
+- **Anti-ReDoS & masquage secrets** : validation des Regex utilisateur + timeout strict `100 ms`, masquage automatique des mots de passe/tokens/webhooks avant audit et Discord, rejet des symlinks lors de la lecture des historiques shell.
+- **En-têtes HTTP** : `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`.
+
+---
+
+## Référence API (REST & WebSockets)
+
+> Lorsque la page de connexion est activée, **toutes les routes `/api/*` et `/ws/*`** exigent une session valide (sauf `/api/health`, `GET /api/version`, `/api/auth/status`, `/api/auth/login`, `/api/auth/logout` et `GET /api/setup/status`).
+
+### Santé, Versions & Mise à jour web
+| Méthode | Route | Description |
+| --- | --- | --- |
+| `GET` | `/api/health` | Statut de santé et versions API / Dashboard |
+| `GET` | `/api/version?force=true` | Comparaison versions installées vs dernières releases GitHub (`vX.Y.Z`) |
+| `GET` | `/api/version/update-status` | Statut et logs de la mise à jour web |
+| `POST` | `/api/version/update` | Lance la mise à jour web vers la dernière release |
+
+### Authentification, Sessions & Setup initial
+| Méthode | Route | Description |
+| --- | --- | --- |
+| `GET` | `/api/auth/status` | État de l'authentification et de la session courante |
+| `POST` | `/api/auth/login` / `/logout` | Connexion / Déconnexion |
+| `PUT` | `/api/auth/config` | Active/désactive la page de connexion ou modifie les identifiants |
+| `GET` | `/api/auth/sessions` | Liste les sessions actives (appareil, IP, dates, `isCurrent`) |
+| `DELETE` | `/api/auth/sessions/{sid}` | Révoque une session précise |
+| `POST` | `/api/auth/sessions/revoke-all` | Régénère le secret HMAC et déconnecte toutes les sessions (`keepCurrent` optionnel) |
+| `GET` | `/api/setup/status` | Indique si l'instance est déjà configurée |
+| `POST` | `/api/setup/complete`, `/skip`, `/test-webhook` | Configuration initiale (retourne `404` définitivement une fois configuré) |
+
+### Métriques, Historique SQLite, Disques & Réseau
+| Méthode | Route | Description |
+| --- | --- | --- |
+| `GET` | `/api/dashboard` | Snapshot complet (CPU, RAM, disques, réseau, processus, services, infos) |
+| `GET` | `/api/cpu`, `/api/memory`, `/api/disk`, `/api/network`, `/api/information`, `/api/gpu` | Métriques détaillées par ressource |
+| `GET` | `/api/history?range=1h\|24h\|7d\|30d` | Historique SQLite agrégé + statistiques (moyennes/pics) |
+| `GET` | `/api/disk/folders?path=/&limit=15` | Analyseur des dossiers les plus volumineux |
+| `GET` | `/api/disk/prediction` | Prédiction de saturation disque (régression linéaire 30j) |
+| `GET` | `/api/network/ports` | Ports TCP/UDP en écoute + processus & PID (`ss` ou `/proc/net`) |
+| `GET` | `/api/network/gateway` | Passerelle réseau par défaut (`/proc/net/route`) |
+| `GET` | `/api/network/ping?target=1.1.1.1` | Mesure de latence ping sécurisée (`gateway` ou hôte/IP validé) |
+
+### Services, Processus, Journaux, Comptes & Audit
+| Méthode | Route | Description |
+| --- | --- | --- |
+| `GET` | `/api/services` | Liste et statut des unités `systemd` |
+| `POST` | `/api/services/{name}/{start\|stop\|restart}` | Contrôle d'un service `systemd` (audité) |
+| `GET` | `/api/processes?limit=60` | Top des processus actifs |
+| `GET` | `/api/logs?count=120` | Journaux système unifiés |
+| `GET` | `/api/accounts` | Comptes Linux (`/etc/passwd`) |
+| `GET` | `/api/accounts/{username}/logs?count=200` | Commandes exécutées par un compte (`bash`/`zsh`/`fish`/`sudo`) |
+| `GET` | `/api/audit?category=&severity=&search=&limit=200` | Journal d'audit en lecture seule + statistiques 24h |
+
+### Alertes Discord, Mises à jour `apt`, Alimentation & Modules
+| Méthode | Route | Description |
+| --- | --- | --- |
+| `GET` / `PUT` | `/api/alerts/config` | Configuration Discord, seuils, commandes sensibles et Daily Digest (avec fuseau horaire) |
+| `POST` | `/api/alerts/test` | Envoie un embed Discord de test |
+| `POST` | `/api/alerts/digest/send` | Envoie immédiatement le rapport quotidien Discord |
+| `POST` | `/api/alerts/sensitive-test` | Teste une commande contre les règles actives + aperçu masqué |
+| `GET` | `/api/system/updates?refresh=false` | Liste des paquets `apt` et correctifs de sécurité en attente |
+| `GET` / `POST` | `/api/system/updates/status` · `/upgrade` | Statut live et lancement sécurisé de `apt upgrade` (auth obligatoire) |
+| `GET` | `/api/system/power/status` | Détection `/var/run/reboot-required` et paquets responsables |
+| `POST` | `/api/system/power/reboot` · `/shutdown` | Redémarrage / Extinction (auth + mot de passe + confirmation `REBOOT`/`SHUTDOWN`) |
+| `GET` | `/api/modules`, `/api/modules/ssh-monitor` | État des modules `Tools-Linux` et détails `SSH-Monitor` |
+| `POST` / `PUT` / `DELETE` | `/api/modules/ssh-monitor/*` | Install, update, uninstall, service control, config & whitelist IP |
+
+### Flux temps réel WebSockets
+| Route | Description |
+| --- | --- |
+| `/ws/dashboard` | Diffusion temps réel des métriques système |
+| `/ws/services` | Statut temps réel des services `systemd` |
+| `/ws/logs` | Flux continu des journaux système |
+| `/ws/accounts/{username}/commands` | Flux des commandes exécutées par un compte utilisateur |
+
+---
+
+## Développement & Build
+
+```bash
+# Restaurer et lancer en développement
+dotnet run --project Linux-Monitor-API/Linux-Monitor-API.csproj
+
+# Compiler en Release
+dotnet build Linux-Monitor-API/Linux-Monitor-API.csproj -c Release
+
+# Publier pour déploiement
+dotnet publish Linux-Monitor-API/Linux-Monitor-API.csproj -c Release -o ./publish
+```

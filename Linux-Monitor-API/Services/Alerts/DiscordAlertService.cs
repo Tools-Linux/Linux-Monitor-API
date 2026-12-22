@@ -1,21 +1,32 @@
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Linux_Monitor_API.Models.Alerts;
+using Linux_Monitor_API.Services.Audit;
+using Linux_Monitor_API.Services.Auth;
 using Linux_Monitor_API.Services.CPU;
 using Linux_Monitor_API.Services.Disk;
+using Linux_Monitor_API.Services.History;
+using Linux_Monitor_API.Services.Information;
 using Linux_Monitor_API.Services.Memory;
+using Linux_Monitor_API.Services.Modules;
 using Linux_Monitor_API.Services.Services;
+using Linux_Monitor_API.Services.SystemUpdates;
 
 namespace Linux_Monitor_API.Services.Alerts;
 
 public class DiscordAlertService : BackgroundService
 {
+    private const int MaxSensitiveRules = 60;
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         WriteIndented = true
     };
+
+    private static readonly Regex SafeRuleIdRegex = new(@"^[a-zA-Z0-9_-]{1,40}$", RegexOptions.Compiled);
 
     private readonly object _configLock = new();
     private readonly string _configPath;
@@ -26,6 +37,11 @@ public class DiscordAlertService : BackgroundService
     private readonly MemoryServices _memoryServices;
     private readonly DiskServices _diskServices;
     private readonly ServicesManager _servicesManager;
+    private readonly MetricsHistoryService _historyService;
+    private readonly SystemUpdatesService _updatesService;
+    private readonly ModulesService _modulesService;
+    private readonly AuditService _auditService;
+    private readonly InformationServices _infoService;
 
     private AlertConfig _config;
 
@@ -33,18 +49,29 @@ public class DiscordAlertService : BackgroundService
         CpuServices cpuServices,
         MemoryServices memoryServices,
         DiskServices diskServices,
-        ServicesManager servicesManager)
+        ServicesManager servicesManager,
+        MetricsHistoryService historyService,
+        SystemUpdatesService updatesService,
+        ModulesService modulesService,
+        AuditService auditService,
+        InformationServices infoService)
     {
         _cpuServices = cpuServices;
         _memoryServices = memoryServices;
         _diskServices = diskServices;
         _servicesManager = servicesManager;
+        _historyService = historyService;
+        _updatesService = updatesService;
+        _modulesService = modulesService;
+        _auditService = auditService;
+        _infoService = infoService;
 
         var dataDir = Environment.GetEnvironmentVariable("DATA_DIR");
         if (string.IsNullOrWhiteSpace(dataDir))
             dataDir = Path.Combine(AppContext.BaseDirectory, "data");
 
         Directory.CreateDirectory(dataDir);
+        AuthService.TrySetRestrictiveDirPermissions(dataDir);
         _configPath = Path.Combine(dataDir, "alerts.json");
         _config = LoadConfig();
     }
@@ -53,20 +80,7 @@ public class DiscordAlertService : BackgroundService
     {
         lock (_configLock)
         {
-            return new AlertConfig
-            {
-                Enabled = _config.Enabled,
-                DiscordWebhookUrl = _config.DiscordWebhookUrl,
-                CooldownMinutes = _config.CooldownMinutes,
-                Thresholds = new AlertThresholds
-                {
-                    Cpu = _config.Thresholds.Cpu,
-                    Memory = _config.Thresholds.Memory,
-                    Disk = _config.Thresholds.Disk,
-                    Temp = _config.Thresholds.Temp,
-                    NotifyFailedServices = _config.Thresholds.NotifyFailedServices
-                }
-            };
+            return CloneConfig(_config);
         }
     }
 
@@ -78,28 +92,109 @@ public class DiscordAlertService : BackgroundService
             return (false, "URL de webhook Discord invalide (attendu: https://discord.com/api/webhooks/...).", GetConfig());
         }
 
-        var sanitized = new AlertConfig
+        // Validation des règles de commandes sensibles
+        var incomingSensitive = incoming.SensitiveCommands ?? new SensitiveCommandsConfig();
+        var rawRules = incomingSensitive.Rules ?? [];
+        if (rawRules.Count > MaxSensitiveRules)
+            return (false, $"Maximum {MaxSensitiveRules} règles de commandes sensibles autorisées.", GetConfig());
+
+        var validatedRules = new List<SensitiveCommandRule>();
+        var usedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        for (var i = 0; i < rawRules.Count; i++)
         {
-            Enabled = incoming.Enabled,
-            DiscordWebhookUrl = url,
-            CooldownMinutes = Math.Clamp(incoming.CooldownMinutes, 1, 1440),
-            Thresholds = new AlertThresholds
+            var r = rawRules[i];
+            var name = (r.Name ?? "").Trim();
+            var pattern = (r.Pattern ?? "").Trim();
+            var category = string.IsNullOrWhiteSpace(r.Category) ? "Personnalisé" : r.Category.Trim();
+            var severity = r.Severity?.ToLowerInvariant() is "critical" or "warn" ? r.Severity.ToLowerInvariant() : "warn";
+
+            if (string.IsNullOrWhiteSpace(name) || name.Length > 80)
+                return (false, $"Règle #{i + 1} : le nom doit contenir entre 1 et 80 caractères.", GetConfig());
+
+            if (pattern.Length < 2 || pattern.Length > 120)
+                return (false, $"Règle « {name} » : le motif doit contenir entre 2 et 120 caractères.", GetConfig());
+
+            if (category.Length > 40)
+                category = category[..40];
+
+            if (r.IsRegex)
             {
-                Cpu = Math.Clamp(incoming.Thresholds?.Cpu ?? 85, 10, 100),
-                Memory = Math.Clamp(incoming.Thresholds?.Memory ?? 90, 10, 100),
-                Disk = Math.Clamp(incoming.Thresholds?.Disk ?? 80, 10, 100),
-                Temp = Math.Clamp(incoming.Thresholds?.Temp ?? 75, 30, 120),
-                NotifyFailedServices = incoming.Thresholds?.NotifyFailedServices ?? true
+                if (!TryValidateSafeRegex(pattern, out var regexErr))
+                    return (false, $"Règle « {name} » : expression régulière invalide ({regexErr}).", GetConfig());
             }
-        };
+
+            var id = (r.Id ?? "").Trim();
+            if (string.IsNullOrWhiteSpace(id) || !SafeRuleIdRegex.IsMatch(id) || !usedIds.Add(id))
+            {
+                id = $"rule-{Guid.NewGuid().ToString("N")[..8]}";
+                usedIds.Add(id);
+            }
+
+            validatedRules.Add(new SensitiveCommandRule
+            {
+                Id = id,
+                Name = name,
+                Category = category,
+                Pattern = pattern,
+                Severity = severity,
+                Enabled = r.Enabled,
+                IsRegex = r.IsRegex
+            });
+        }
+
+        var validatedAccounts = (incomingSensitive.Accounts ?? [])
+            .Select(a => (a ?? "").Trim())
+            .Where(a => !string.IsNullOrWhiteSpace(a) && a.Length <= 32)
+            .Distinct(StringComparer.Ordinal)
+            .Take(50)
+            .ToList();
+
+        var incomingDigest = incoming.DailyDigest ?? new DailyDigestConfig();
+        var digestTz = string.IsNullOrWhiteSpace(incomingDigest.TimeZone)
+            ? "Europe/Paris"
+            : incomingDigest.TimeZone.Trim();
+
+        if (digestTz.Length > 64 || !IsValidTimeZone(digestTz))
+            return (false, $"Fuseau horaire invalide : « {digestTz} ».", GetConfig());
 
         lock (_configLock)
         {
+            var sanitized = new AlertConfig
+            {
+                Enabled = incoming.Enabled,
+                DiscordWebhookUrl = url,
+                CooldownMinutes = Math.Clamp(incoming.CooldownMinutes, 1, 1440),
+                Thresholds = new AlertThresholds
+                {
+                    Cpu = Math.Clamp(incoming.Thresholds?.Cpu ?? 85, 10, 100),
+                    Memory = Math.Clamp(incoming.Thresholds?.Memory ?? 90, 10, 100),
+                    Disk = Math.Clamp(incoming.Thresholds?.Disk ?? 80, 10, 100),
+                    Temp = Math.Clamp(incoming.Thresholds?.Temp ?? 75, 30, 120),
+                    NotifyFailedServices = incoming.Thresholds?.NotifyFailedServices ?? true
+                },
+                SensitiveCommands = new SensitiveCommandsConfig
+                {
+                    Enabled = incomingSensitive.Enabled,
+                    MonitorAllAccounts = incomingSensitive.MonitorAllAccounts,
+                    Accounts = validatedAccounts,
+                    Rules = validatedRules
+                },
+                DailyDigest = new DailyDigestConfig
+                {
+                    Enabled = incomingDigest.Enabled,
+                    TimeZone = digestTz,
+                    Hour = Math.Clamp(incomingDigest.Hour, 0, 23),
+                    Minute = Math.Clamp(incomingDigest.Minute, 0, 59),
+                    LastSentDate = _config.DailyDigest?.LastSentDate
+                }
+            };
+
             _config = sanitized;
             SaveConfig(_config);
         }
 
-        return (true, "Configuration des alertes enregistrée.", GetConfig());
+        return (true, "Configuration des alertes et règles enregistrée.", GetConfig());
     }
 
     public async Task<(bool Ok, string Message)> SendTestEmbedAsync(string? overrideWebhookUrl = null)
@@ -125,7 +220,7 @@ public class DiscordAlertService : BackgroundService
                 {
                     title = "Test de connexion Linux-Monitor",
                     description = $"Le webhook Discord est bien configuré pour le serveur **{cpu.Host}**.",
-                    color = 0x10B981, // Emerald green
+                    color = 0x10B981,
                     fields = new object[]
                     {
                         new { name = "CPU", value = $"{cpu.Usage:F1}% ({cpu.Core} cœurs)", inline = true },
@@ -142,9 +237,213 @@ public class DiscordAlertService : BackgroundService
         return await PostToDiscordAsync(webhookUrl, embed);
     }
 
+    public async Task<(bool Ok, string Message)> SendPowerActionEmbedAsync(
+        string action,
+        string actor,
+        string ip,
+        CancellationToken ct = default)
+    {
+        var cfg = GetConfig();
+        if (!IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl))
+            return (false, "Aucun webhook Discord configuré.");
+
+        var host = Environment.MachineName;
+        var isShutdown = action.Equals("shutdown", StringComparison.OrdinalIgnoreCase);
+        var title = isShutdown
+            ? $"[CRITIQUE] Arrêt du serveur déclenché — {host}"
+            : $"[ATTENTION] Redémarrage du serveur déclenché — {host}";
+        var desc = isShutdown
+            ? $"Un arrêt complet de **{host}** a été demandé depuis le panel Linux-Monitor."
+            : $"Un redémarrage de **{host}** a été demandé depuis le panel Linux-Monitor.";
+
+        var payload = new
+        {
+            username = "Linux-Monitor • Sécurité",
+            embeds = new[]
+            {
+                new
+                {
+                    title,
+                    description = desc,
+                    color = isShutdown ? 0xEF4444 : 0xF59E0B,
+                    fields = new object[]
+                    {
+                        new { name = "Action", value = isShutdown ? "Extinction (poweroff)" : "Redémarrage (reboot)", inline = true },
+                        new { name = "Administrateur", value = $"`{actor}`", inline = true },
+                        new { name = "Adresse IP", value = $"`{ip}`", inline = true }
+                    },
+                    footer = new { text = $"Linux-Monitor • Action d'alimentation ({host})" },
+                    timestamp = DateTimeOffset.UtcNow.ToString("O")
+                }
+            }
+        };
+
+        return await PostToDiscordAsync(cfg.DiscordWebhookUrl, payload, ct);
+    }
+
+    public async Task<(bool Ok, string Message)> SendSensitiveCommandEmbedAsync(
+        string username,
+        string source,
+        string redactedCommand,
+        SensitiveCommandRule rule,
+        CancellationToken ct = default)
+    {
+        var cfg = GetConfig();
+        if (!IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl))
+            return (false, "Aucun webhook Discord configuré.");
+
+        var host = Environment.MachineName;
+        var isCritical = rule.Severity.Equals("critical", StringComparison.OrdinalIgnoreCase);
+        var color = isCritical ? 0xEF4444 : 0xF59E0B;
+        var badge = isCritical ? "CRITIQUE" : "ATTENTION";
+        var displayCmd = redactedCommand.Length > 350 ? redactedCommand[..350] + "…" : redactedCommand;
+        displayCmd = displayCmd.Replace("```", "'''");
+
+        var payload = new
+        {
+            username = "Linux-Monitor • Sécurité",
+            embeds = new[]
+            {
+                new
+                {
+                    title = $"[{badge}] Commande sensible détectée — {host}",
+                    description = $"Le compte **`{username}`** a exécuté une commande correspondant à la règle **{rule.Name}**.",
+                    color,
+                    fields = new object[]
+                    {
+                        new { name = "Compte Linux", value = $"`{username}`", inline = true },
+                        new { name = "Source", value = $"`{source}`", inline = true },
+                        new { name = "Catégorie", value = rule.Category, inline = true },
+                        new { name = "Commande (secrets masqués)", value = $"```bash\n{displayCmd}\n```", inline = false },
+                        new { name = "Règle déclenchée", value = $"{rule.Name} (`{rule.Pattern}`)", inline = false }
+                    },
+                    footer = new { text = $"Linux-Monitor • Surveillance des commandes ({host})" },
+                    timestamp = DateTimeOffset.UtcNow.ToString("O")
+                }
+            }
+        };
+
+        return await PostToDiscordAsync(cfg.DiscordWebhookUrl, payload, ct);
+    }
+
+    public async Task<(bool Ok, string Message)> SendDailyDigestAsync(
+        bool manual = false,
+        string? overrideWebhookUrl = null,
+        CancellationToken ct = default)
+    {
+        var cfg = GetConfig();
+        var webhookUrl = string.IsNullOrWhiteSpace(overrideWebhookUrl)
+            ? cfg.DiscordWebhookUrl
+            : overrideWebhookUrl.Trim();
+
+        if (!IsValidDiscordWebhookUrl(webhookUrl))
+            return (false, "Veuillez configurer une URL de webhook Discord valide.");
+
+        var cpu = await _cpuServices.Get();
+        var mem = await _memoryServices.GetAsync();
+        var disk = await _diskServices.Get();
+        var stats24h = _historyService.GetLast24hStats();
+        var audit24h = _auditService.GetStatsLast24h();
+        var updates = await _updatesService.GetUpdatesAsync(forceRefresh: false);
+
+        string sshField;
+        try
+        {
+            var ssh = await _modulesService.GetSshMonitorDetailsAsync(forceRefresh: false);
+            if (!ssh.Summary.Installed)
+                sshField = "Non installé";
+            else
+                sshField = $"{(ssh.Summary.Running ? "Actif" : "Arrêté")} • {ssh.Stats.ActiveSessionsCount} session(s) • {ssh.Stats.RecentAlertsCount} alerte(s)";
+        }
+        catch
+        {
+            sshField = "Indisponible";
+        }
+
+        string uptimeStr = "—";
+        try
+        {
+            var infoObj = await _infoService.Get();
+            var timeProp = infoObj.GetType().GetProperty("time");
+            uptimeStr = timeProp?.GetValue(infoObj)?.ToString() ?? "—";
+        }
+        catch { }
+
+        var updatesField = !updates.Supported
+            ? "apt non disponible"
+            : updates.TotalCount == 0
+                ? "Système à jour (0 paquet)"
+                : $"{updates.TotalCount} paquet(s) ({updates.SecurityCount} sécurité)";
+
+        var hasAttention = updates.SecurityCount > 0 || audit24h.FailedLogins > 0 || audit24h.SensitiveCommands > 0 || disk.Usage >= 85;
+        var color = hasAttention ? 0xF59E0B : 0x3B82F6;
+
+        var cpuSummary = stats24h.SampleCount > 0
+            ? $"Actuel : **{cpu.Usage:F1}%**\nMoy. 24h : {stats24h.AvgCpu:F1}% • Pic : **{stats24h.MaxCpu:F1}%**"
+            : $"Actuel : **{cpu.Usage:F1}%**";
+
+        var ramSummary = stats24h.SampleCount > 0
+            ? $"Actuel : **{mem.Usage:F1}%** ({mem.UsedGb:F1}/{mem.TotalGb:F1} GB)\nMoy. 24h : {stats24h.AvgMem:F1}% • Pic : **{stats24h.MaxMem:F1}%**"
+            : $"Actuel : **{mem.Usage:F1}%** ({mem.UsedGb:F1}/{mem.TotalGb:F1} GB)";
+
+        var diskPrediction = _historyService.GetDiskPrediction(disk.Usage, disk.TotalGb, disk.UsedGb, disk.FreeGb);
+        var diskSummary = $"**{disk.FreeGb:F1} GB libres** sur {disk.TotalGb:F1} GB ({disk.Usage:F1}% utilisé)";
+        if (diskPrediction.Status == "filling" && diskPrediction.DaysUntilFull.HasValue && diskPrediction.DaysUntilFull.Value <= 30)
+        {
+            diskSummary += $"\nPrédiction : plein dans **~{diskPrediction.DaysUntilFull.Value:F0} jour(s)** (+{diskPrediction.DailyGrowthGb:F2} GB/j)";
+        }
+
+        var securitySummary = $"Échecs connexion panel (24h) : **{audit24h.FailedLogins}**\nCommandes sensibles (24h) : **{audit24h.SensitiveCommands}**\nActions services/modules : **{audit24h.ServiceActions + audit24h.ModuleActions}**";
+
+        var payload = new
+        {
+            username = "Linux-Monitor • Rapport Quotidien",
+            embeds = new[]
+            {
+                new
+                {
+                    title = $"Rapport quotidien serveur — {cpu.Host}",
+                    description = $"Synthèse des dernières 24h pour **{cpu.Host}** ({cpu.Os}).",
+                    color,
+                    fields = new object[]
+                    {
+                        new { name = "Uptime", value = uptimeStr, inline = true },
+                        new { name = "Load Average", value = $"`{cpu.Load[0]:F2} {cpu.Load[1]:F2} {cpu.Load[2]:F2}`", inline = true },
+                        new { name = "Mises à jour Linux (apt)", value = updatesField, inline = true },
+                        new { name = "CPU (24h)", value = cpuSummary, inline = true },
+                        new { name = "RAM (24h)", value = ramSummary, inline = true },
+                        new { name = "Espace disque", value = diskSummary, inline = false },
+                        new { name = "SSH-Monitor", value = sshField, inline = true },
+                        new { name = "Sécurité & Audit (24h)", value = securitySummary, inline = true }
+                    },
+                    footer = new
+                    {
+                        text = manual
+                            ? $"Linux-Monitor • Rapport manuel ({cfg.DailyDigest.TimeZone})"
+                            : $"Linux-Monitor • Rapport quotidien ({cfg.DailyDigest.Hour:00}:{cfg.DailyDigest.Minute:00} {cfg.DailyDigest.TimeZone})"
+                    },
+                    timestamp = DateTimeOffset.UtcNow.ToString("O")
+                }
+            }
+        };
+
+        var result = await PostToDiscordAsync(webhookUrl, payload, ct);
+        if (result.Ok && !manual)
+        {
+            var tz = ResolveTimeZone(cfg.DailyDigest.TimeZone);
+            var today = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, tz).ToString("yyyy-MM-dd");
+            lock (_configLock)
+            {
+                _config.DailyDigest.LastSentDate = today;
+                SaveConfig(_config);
+            }
+        }
+
+        return result;
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        // Initial grace period before monitoring alerts
         try { await Task.Delay(TimeSpan.FromSeconds(15), stoppingToken); }
         catch (OperationCanceledException) { return; }
 
@@ -157,6 +456,8 @@ public class DiscordAlertService : BackgroundService
                 {
                     await CheckAndNotifyAsync(cfg, stoppingToken);
                 }
+
+                await CheckAndSendDailyDigestAsync(cfg, stoppingToken);
             }
             catch (OperationCanceledException)
             {
@@ -178,6 +479,29 @@ public class DiscordAlertService : BackgroundService
         }
     }
 
+    private async Task CheckAndSendDailyDigestAsync(AlertConfig cfg, CancellationToken ct)
+    {
+        if (!cfg.DailyDigest.Enabled || !IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl))
+            return;
+
+        var tz = ResolveTimeZone(cfg.DailyDigest.TimeZone);
+        var localNow = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, tz);
+        var today = localNow.ToString("yyyy-MM-dd");
+        if (string.Equals(cfg.DailyDigest.LastSentDate, today, StringComparison.Ordinal))
+            return;
+
+        var scheduledMinutes = cfg.DailyDigest.Hour * 60 + cfg.DailyDigest.Minute;
+        var currentMinutes = localNow.Hour * 60 + localNow.Minute;
+
+        // Envoi dans une fenêtre de 10 min à partir de l'heure locale planifiée
+        if (currentMinutes >= scheduledMinutes && currentMinutes <= scheduledMinutes + 10)
+        {
+            var (ok, msg) = await SendDailyDigestAsync(manual: false, ct: ct);
+            _auditService.Log("alerts", ok ? "info" : "warn", "daily_digest_auto", "system", "local",
+                $"Rapport quotidien Discord ({cfg.DailyDigest.TimeZone}) : {msg}", ok);
+        }
+    }
+
     private async Task CheckAndNotifyAsync(AlertConfig cfg, CancellationToken ct)
     {
         var cpu = await _cpuServices.Get();
@@ -191,42 +515,22 @@ public class DiscordAlertService : BackgroundService
 
         if (cpu.Usage >= cfg.Thresholds.Cpu)
         {
-            triggered.Add((
-                "cpu",
-                "Charge CPU élevée",
-                $"{cpu.Usage:F1}%",
-                $"{cfg.Thresholds.Cpu:F0}%",
-                cpu.Usage >= 95));
+            triggered.Add(("cpu", "Charge CPU élevée", $"{cpu.Usage:F1}%", $"{cfg.Thresholds.Cpu:F0}%", cpu.Usage >= 95));
         }
 
         if (mem.Usage >= cfg.Thresholds.Memory)
         {
-            triggered.Add((
-                "memory",
-                "Mémoire RAM élevée",
-                $"{mem.Usage:F1}% ({mem.UsedGb:F1}/{mem.TotalGb:F1} GB)",
-                $"{cfg.Thresholds.Memory:F0}%",
-                mem.Usage >= 95));
+            triggered.Add(("memory", "Mémoire RAM élevée", $"{mem.Usage:F1}% ({mem.UsedGb:F1}/{mem.TotalGb:F1} GB)", $"{cfg.Thresholds.Memory:F0}%", mem.Usage >= 95));
         }
 
         if (disk.Usage >= cfg.Thresholds.Disk)
         {
-            triggered.Add((
-                "disk",
-                "Occupation disque élevée",
-                $"{disk.Usage:F1}% ({disk.UsedGb:F1}/{disk.TotalGb:F1} GB)",
-                $"{cfg.Thresholds.Disk:F0}%",
-                disk.Usage >= 90));
+            triggered.Add(("disk", "Occupation disque élevée", $"{disk.Usage:F1}% ({disk.UsedGb:F1}/{disk.TotalGb:F1} GB)", $"{cfg.Thresholds.Disk:F0}%", disk.Usage >= 90));
         }
 
         if (cpu.TempCpu.HasValue && cpu.TempCpu.Value >= cfg.Thresholds.Temp)
         {
-            triggered.Add((
-                "temp",
-                "Température CPU élevée",
-                $"{cpu.TempCpu.Value:F1}°C",
-                $"{cfg.Thresholds.Temp:F0}°C",
-                cpu.TempCpu.Value >= 85));
+            triggered.Add(("temp", "Température CPU élevée", $"{cpu.TempCpu.Value:F1}°C", $"{cfg.Thresholds.Temp:F0}°C", cpu.TempCpu.Value >= 85));
         }
 
         if (services != null && services.Failed > 0)
@@ -236,12 +540,8 @@ public class DiscordAlertService : BackgroundService
                 .Take(5)
                 .Select(s => s.Name));
 
-            triggered.Add((
-                "services",
-                $"{services.Failed} service(s) en échec",
-                string.IsNullOrWhiteSpace(failedNames) ? $"{services.Failed} unité(s)" : failedNames,
-                "0 échec",
-                true));
+            triggered.Add(("services", $"{services.Failed} service(s) en échec",
+                string.IsNullOrWhiteSpace(failedNames) ? $"{services.Failed} unité(s)" : failedNames, "0 échec", true));
         }
 
         if (triggered.Count == 0) return;
@@ -255,7 +555,7 @@ public class DiscordAlertService : BackgroundService
         if (toSend.Count == 0) return;
 
         var hasCritical = toSend.Any(a => a.Critical);
-        var color = hasCritical ? 0xEF4444 : 0xF59E0B; // Red or Amber
+        var color = hasCritical ? 0xEF4444 : 0xF59E0B;
         var severityLabel = hasCritical ? "CRITIQUE" : "AVERTISSEMENT";
 
         var fields = toSend.Select(a => (object)new
@@ -327,6 +627,91 @@ public class DiscordAlertService : BackgroundService
         return validHost && uri.AbsolutePath.StartsWith("/api/webhooks/", StringComparison.OrdinalIgnoreCase);
     }
 
+    public static bool TryValidateSafeRegex(string pattern, out string error)
+    {
+        error = "";
+        // Protection anti-ReDoS contre les quantificateurs imbriqués catastrophiques (ex: (a+)+, (.*)+)
+        if (Regex.IsMatch(pattern, @"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*]"))
+        {
+            error = "quantificateur imbriqué dangereux (protection anti-ReDoS)";
+            return false;
+        }
+
+        try
+        {
+            var rx = new Regex(pattern, RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(100));
+            _ = rx.IsMatch("sudo ls -la /tmp");
+            _ = rx.IsMatch(new string('a', 32) + "!");
+            return true;
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            error = "expression trop lente / risque ReDoS (timeout 100ms dépassé)";
+            return false;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
+        }
+    }
+
+    public static bool IsValidTimeZone(string? tzId)
+    {
+        if (string.IsNullOrWhiteSpace(tzId)) return false;
+        if (tzId.Equals("UTC", StringComparison.OrdinalIgnoreCase)) return true;
+        return TimeZoneInfo.TryFindSystemTimeZoneById(tzId, out _);
+    }
+
+    public static TimeZoneInfo ResolveTimeZone(string? tzId)
+    {
+        if (!string.IsNullOrWhiteSpace(tzId) && TimeZoneInfo.TryFindSystemTimeZoneById(tzId, out var tz))
+            return tz;
+        return TimeZoneInfo.Utc;
+    }
+
+    private static AlertConfig CloneConfig(AlertConfig src)
+    {
+        return new AlertConfig
+        {
+            Enabled = src.Enabled,
+            DiscordWebhookUrl = src.DiscordWebhookUrl,
+            CooldownMinutes = src.CooldownMinutes,
+            Thresholds = new AlertThresholds
+            {
+                Cpu = src.Thresholds.Cpu,
+                Memory = src.Thresholds.Memory,
+                Disk = src.Thresholds.Disk,
+                Temp = src.Thresholds.Temp,
+                NotifyFailedServices = src.Thresholds.NotifyFailedServices
+            },
+            SensitiveCommands = new SensitiveCommandsConfig
+            {
+                Enabled = src.SensitiveCommands.Enabled,
+                MonitorAllAccounts = src.SensitiveCommands.MonitorAllAccounts,
+                Accounts = [.. src.SensitiveCommands.Accounts],
+                Rules = src.SensitiveCommands.Rules.Select(r => new SensitiveCommandRule
+                {
+                    Id = r.Id,
+                    Name = r.Name,
+                    Category = r.Category,
+                    Pattern = r.Pattern,
+                    Severity = r.Severity,
+                    Enabled = r.Enabled,
+                    IsRegex = r.IsRegex
+                }).ToList()
+            },
+            DailyDigest = new DailyDigestConfig
+            {
+                Enabled = src.DailyDigest.Enabled,
+                TimeZone = string.IsNullOrWhiteSpace(src.DailyDigest.TimeZone) ? "Europe/Paris" : src.DailyDigest.TimeZone,
+                Hour = src.DailyDigest.Hour,
+                Minute = src.DailyDigest.Minute,
+                LastSentDate = src.DailyDigest.LastSentDate
+            }
+        };
+    }
+
     private AlertConfig LoadConfig()
     {
         try
@@ -338,6 +723,23 @@ public class DiscordAlertService : BackgroundService
                 if (parsed != null)
                 {
                     parsed.Thresholds ??= new AlertThresholds();
+                    parsed.SensitiveCommands ??= new SensitiveCommandsConfig();
+                    if (parsed.SensitiveCommands.Rules == null || parsed.SensitiveCommands.Rules.Count == 0)
+                        parsed.SensitiveCommands.Rules = SensitiveCommandsConfig.CreateDefaultRules();
+                    else
+                    {
+                        // Auto-migration de l'ancien motif par défaut chmod-777 si déjà persisté
+                        foreach (var rule in parsed.SensitiveCommands.Rules)
+                        {
+                            if (rule.Id == "chmod-777" &&
+                                rule.Pattern == @"\bchmod\s+(-[a-zA-Z]+\s+)*(0?777|a\+rwx)\b")
+                            {
+                                rule.Pattern = @"\bchmod\s+(?:-[a-zA-Z]{1,6}\s+){0,3}(0?777|a\+rwx)\b";
+                            }
+                        }
+                    }
+                    parsed.SensitiveCommands.Accounts ??= [];
+                    parsed.DailyDigest ??= new DailyDigestConfig();
                     return parsed;
                 }
             }
@@ -353,8 +755,7 @@ public class DiscordAlertService : BackgroundService
         {
             var json = JsonSerializer.Serialize(config, JsonOptions);
             File.WriteAllText(_configPath, json);
-            if (OperatingSystem.IsLinux())
-                File.SetUnixFileMode(_configPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            AuthService.TrySetRestrictiveFilePermissions(_configPath);
         }
         catch (Exception ex)
         {

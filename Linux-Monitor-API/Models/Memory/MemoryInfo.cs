@@ -18,7 +18,20 @@ public class MemoryInfo
     public double FreeGb { get; set; }
     public double CachedGb { get; set; }
 
+    public double BuffersGb { get; set; }
+    public double PageCacheGb { get; set; }
+    public double SlabGb { get; set; }
+    public double ShmemGb { get; set; }
+    public double DirtyGb { get; set; }
+    public double ActiveGb { get; set; }
+    public double InactiveGb { get; set; }
+    public double MemFreeRawGb { get; set; }
+
     public double SwapTotalGb { get; set; }
     public double SwapUsedGb { get; set; }
+    public double SwapFreeGb { get; set; }
     public double SwapUsage { get; set; }
+    public int? Swappiness { get; set; }
+    public long HugePagesTotal { get; set; }
+    public long HugePagesFree { get; set; }
 }

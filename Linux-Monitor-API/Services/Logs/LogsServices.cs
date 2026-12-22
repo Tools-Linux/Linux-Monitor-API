@@ -116,7 +116,7 @@ public class LogsServices
             .ToList();
     }
 
-    private static (string Timestamp, string Level, string Service, string Pid, string Message) ParseTextLogLine(
+    internal static (string Timestamp, string Level, string Service, string Pid, string Message) ParseTextLogLine(
         string line,
         string defaultService)
     {
@@ -199,7 +199,7 @@ public class LogsServices
         }
     }
 
-    private static DateTimeOffset GetTimestamp(JsonElement json)
+    internal static DateTimeOffset GetTimestamp(JsonElement json)
     {
         if (!json.TryGetProperty("__REALTIME_TIMESTAMP", out var time))
             return DateTimeOffset.UtcNow;
@@ -210,7 +210,7 @@ public class LogsServices
         return DateTimeOffset.UtcNow;
     }
 
-    private static string GetLevel(JsonElement json)
+    internal static string GetLevel(JsonElement json)
     {
         if (!json.TryGetProperty("PRIORITY", out var priority) || priority.ValueKind != JsonValueKind.String)
             return "INFO";

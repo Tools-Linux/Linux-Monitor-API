@@ -1,16 +1,25 @@
 using System.Text.Json;
 using Linux_Monitor_API.Services.Alerts;
+using Linux_Monitor_API.Services.Audit;
 using Linux_Monitor_API.Services.Auth;
 using Linux_Monitor_API.Services.CPU;
+using Linux_Monitor_API.Services.Database;
 using Linux_Monitor_API.Services.Disk;
+using Linux_Monitor_API.Services.History;
 using Linux_Monitor_API.Services.Information;
 using Linux_Monitor_API.Services.Logs;
+using Linux_Monitor_API.Services.Accounts;
 using Linux_Monitor_API.Services.Memory;
+using Linux_Monitor_API.Services.Modules;
 using Linux_Monitor_API.Services.Network;
+using Linux_Monitor_API.Services.Power;
 using Linux_Monitor_API.Services.Processes;
 using Linux_Monitor_API.Services.Services;
+using Linux_Monitor_API.Services.Setup;
+using Linux_Monitor_API.Services.SystemUpdates;
 using Linux_Monitor_API.Services.Version;
 using Linux_Monitor_API.Websocket;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.Extensions.FileProviders;
 
 // Support SSH CLI check: dotnet Linux-Monitor-API.dll --version
@@ -61,17 +70,26 @@ builder.Services.AddCors(options =>
     });
 });
 
+builder.Services.AddSingleton<SqliteDb>();
+builder.Services.AddSingleton<AuditService>();
 builder.Services.AddSingleton<CpuServices>();
 builder.Services.AddSingleton<MemoryServices>();
 builder.Services.AddSingleton<DiskServices>();
 builder.Services.AddSingleton<NetworkServices>();
 builder.Services.AddSingleton<InformationServices>();
 builder.Services.AddSingleton<LogsServices>();
+builder.Services.AddSingleton<AccountsServices>();
+builder.Services.AddSingleton<AccountCommandsWebsocket>();
 builder.Services.AddSingleton<ServicesManager>();
 builder.Services.AddSingleton<ProcessesServices>();
+builder.Services.AddSingleton<ModulesService>();
 builder.Services.AddSingleton<VersionService>();
 builder.Services.AddSingleton<SelfUpdateService>();
 builder.Services.AddSingleton<AuthService>();
+builder.Services.AddSingleton<SystemUpdatesService>();
+
+builder.Services.AddSingleton<MetricsHistoryService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<MetricsHistoryService>());
 
 builder.Services.AddSingleton<DashboardWebSocket>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<DashboardWebSocket>());
@@ -85,6 +103,10 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<ServiceWebsocket>(
 builder.Services.AddSingleton<DiscordAlertService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<DiscordAlertService>());
 
+builder.Services.AddSingleton<SetupService>();
+builder.Services.AddSingleton<PowerService>();
+builder.Services.AddHostedService<SensitiveCommandMonitorService>();
+
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
@@ -97,6 +119,11 @@ if (enableSwagger)
     app.UseSwagger();
     app.UseSwaggerUI();
 }
+
+app.UseForwardedHeaders(new ForwardedHeadersOptions
+{
+    ForwardedHeaders = ForwardedHeaders.XForwardedProto | ForwardedHeaders.XForwardedFor
+});
 
 // Security response headers
 app.Use(async (context, next) =>
@@ -125,12 +152,26 @@ app.Use(async (context, next) =>
              HttpMethods.IsGet(context.Request.Method)) ||
             path.Equals("/api/auth/status", StringComparison.OrdinalIgnoreCase) ||
             path.Equals("/api/auth/login", StringComparison.OrdinalIgnoreCase) ||
-            path.Equals("/api/auth/logout", StringComparison.OrdinalIgnoreCase);
+            path.Equals("/api/auth/logout", StringComparison.OrdinalIgnoreCase) ||
+            path.Equals("/api/setup/status", StringComparison.OrdinalIgnoreCase);
 
         if (!isPublic)
         {
             var auth = context.RequestServices.GetRequiredService<AuthService>();
-            if (auth.IsEnabled && !auth.ValidateRequest(context))
+            var setup = context.RequestServices.GetRequiredService<SetupService>();
+            var isSetupActionRoute =
+                path.Equals("/api/setup/complete", StringComparison.OrdinalIgnoreCase) ||
+                path.Equals("/api/setup/skip", StringComparison.OrdinalIgnoreCase) ||
+                path.Equals("/api/setup/test-webhook", StringComparison.OrdinalIgnoreCase);
+
+            // Une fois l'instance configurée, /api/setup/* n'existe plus (404)
+            if (isSetupActionRoute && (setup.IsCompleted || auth.IsEnabled))
+            {
+                context.Response.StatusCode = StatusCodes.Status404NotFound;
+                return;
+            }
+
+            if (!isSetupActionRoute && auth.IsEnabled && !auth.ValidateRequest(context))
             {
                 context.Response.StatusCode = StatusCodes.Status401Unauthorized;
                 context.Response.ContentType = "application/json";
@@ -165,7 +206,19 @@ if (!string.IsNullOrWhiteSpace(frontendDist) && Directory.Exists(frontendDist))
     var fileProvider = new PhysicalFileProvider(fullDistPath);
 
     app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = fileProvider });
-    app.UseStaticFiles(new StaticFileOptions { FileProvider = fileProvider });
+    app.UseStaticFiles(new StaticFileOptions
+    {
+        FileProvider = fileProvider,
+        OnPrepareResponse = ctx =>
+        {
+            if (ctx.File.Name.Equals("index.html", StringComparison.OrdinalIgnoreCase))
+            {
+                ctx.Context.Response.Headers["Cache-Control"] = "no-cache, no-store, must-revalidate";
+                ctx.Context.Response.Headers["Pragma"] = "no-cache";
+                ctx.Context.Response.Headers["Expires"] = "0";
+            }
+        }
+    });
 }
 
 app.Map("/ws/dashboard", async context =>
@@ -179,6 +232,27 @@ app.Map("/ws/dashboard", async context =>
     var socket = await context.WebSockets.AcceptWebSocketAsync();
     var dashboard = context.RequestServices.GetRequiredService<DashboardWebSocket>();
     await dashboard.HandleAsync(socket, context.RequestAborted);
+});
+
+app.Map("/ws/accounts/{username}/commands", async context =>
+{
+    if (!context.WebSockets.IsWebSocketRequest)
+    {
+        context.Response.StatusCode = 400;
+        return;
+    }
+
+    var username = context.Request.RouteValues["username"]?.ToString() ?? "";
+    var account = context.RequestServices.GetRequiredService<AccountsServices>().FindAccount(username);
+    if (account == null)
+    {
+        context.Response.StatusCode = 404;
+        return;
+    }
+
+    var socket = await context.WebSockets.AcceptWebSocketAsync();
+    var commands = context.RequestServices.GetRequiredService<AccountCommandsWebsocket>();
+    await commands.HandleAsync(socket, account, context.RequestAborted);
 });
 
 app.Map("/ws/logs", async context =>
@@ -224,6 +298,7 @@ if (!string.IsNullOrWhiteSpace(frontendDist) && Directory.Exists(frontendDist))
                 return;
             }
 
+            context.Response.Headers["Cache-Control"] = "no-cache, no-store, must-revalidate";
             context.Response.ContentType = "text/html; charset=utf-8";
             await context.Response.SendFileAsync(indexFile);
         });
