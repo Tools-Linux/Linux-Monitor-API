@@ -622,19 +622,45 @@ WantedBy=multi-user.target
 
     private static string? ReadInstalledVersion()
     {
+        string? fileVer = null;
         try
         {
-            if (!File.Exists(SshMonitorVersionPath)) return null;
-            var text = File.ReadAllText(SshMonitorVersionPath).Replace("\r", "").Trim();
-            var firstLine = text.Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim();
-            if (string.IsNullOrWhiteSpace(firstLine)) return null;
-            var eqIdx = firstLine.IndexOf('=');
-            return eqIdx > 0 ? firstLine[(eqIdx + 1)..].Trim() : firstLine;
+            if (File.Exists(SshMonitorVersionPath))
+            {
+                var text = File.ReadAllText(SshMonitorVersionPath).Replace("\r", "").Trim();
+                var firstLine = text.Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim();
+                if (!string.IsNullOrWhiteSpace(firstLine))
+                {
+                    var eqIdx = firstLine.IndexOf('=');
+                    fileVer = eqIdx > 0 ? firstLine[(eqIdx + 1)..].Trim() : firstLine;
+                }
+            }
         }
-        catch
+        catch { }
+
+        // Si le dépôt source est checkout sur un tag GitHub exact (ex: Beta-1.2.0) plus récent que version.txt
+        // (cas où version.txt n'a pas été bumpé dans le tag), le tag Git fait foi pour éviter les faux "MAJ dispo".
+        string? gitTag = null;
+        try
         {
-            return null;
+            if (Directory.Exists(Path.Combine(SshMonitorSourceDir, ".git")))
+            {
+                var (code, stdout, _) = RunCaptureSync(
+                    "git",
+                    ["-c", "safe.directory=*", "-C", SshMonitorSourceDir, "describe", "--tags", "--exact-match"]);
+                if (code == 0 && !string.IsNullOrWhiteSpace(stdout))
+                    gitTag = stdout.Trim();
+            }
         }
+        catch { }
+
+        if (!string.IsNullOrWhiteSpace(gitTag))
+        {
+            if (string.IsNullOrWhiteSpace(fileVer) || IsNewerVersion(gitTag, fileVer))
+                return gitTag;
+        }
+
+        return fileVer;
     }
 
     private static SshMonitorConfig ReadConfig()
