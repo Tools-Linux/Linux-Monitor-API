@@ -13,10 +13,16 @@ public class ModulesController : ControllerBase
     private readonly ModulesService _modules;
     private readonly AuditService _audit;
     private readonly AuthService _auth;
+    private readonly BackupRestoreService _backupRestore;
 
-    public ModulesController(ModulesService modules, AuditService audit, AuthService auth)
+    public ModulesController(
+        ModulesService modules,
+        BackupRestoreService backupRestore,
+        AuditService audit,
+        AuthService auth)
     {
         _modules = modules;
+        _backupRestore = backupRestore;
         _audit = audit;
         _auth = auth;
     }
@@ -25,7 +31,71 @@ public class ModulesController : ControllerBase
     public async Task<IActionResult> List([FromQuery] bool force = false)
     {
         var modules = await _modules.GetModulesAsync(force);
+        modules.Add(await _backupRestore.GetSummaryAsync(force));
         return Ok(new { modules });
+    }
+
+    [HttpGet("backup-restore")]
+    public async Task<IActionResult> GetBackupRestore([FromQuery] bool force = false)
+    {
+        return Ok(await _backupRestore.GetDetailsAsync(force));
+    }
+
+    [HttpPost("backup-restore/install")]
+    public IActionResult InstallBackupRestore()
+    {
+        var (ok, message) = _backupRestore.TriggerInstallOrUpdate(update: false);
+        LogBackupAction("module_install", message, ok);
+        return ok ? Ok(new { ok = true, message }) : BadRequest(new { ok = false, message });
+    }
+
+    [HttpPost("backup-restore/update")]
+    public IActionResult UpdateBackupRestore()
+    {
+        var (ok, message) = _backupRestore.TriggerInstallOrUpdate(update: true);
+        LogBackupAction("module_update", message, ok);
+        return ok ? Ok(new { ok = true, message }) : BadRequest(new { ok = false, message });
+    }
+
+    [HttpPost("backup-restore/uninstall")]
+    public IActionResult UninstallBackupRestore()
+    {
+        var (ok, message) = _backupRestore.TriggerUninstall();
+        LogBackupAction("module_uninstall", message, ok);
+        return ok ? Ok(new { ok = true, message }) : BadRequest(new { ok = false, message });
+    }
+
+    [HttpPut("backup-restore/config")]
+    public async Task<IActionResult> UpdateBackupRestoreConfig([FromBody] BackupRestoreConfigRequest request)
+    {
+        var (ok, message, config) = await _backupRestore.UpdateConfigAsync(request);
+        LogBackupAction("backup_config", message, ok);
+        return ok
+            ? Ok(new { ok = true, message, config })
+            : BadRequest(new { ok = false, message, config });
+    }
+
+    [HttpPost("backup-restore/backup")]
+    public IActionResult CreateBackup()
+    {
+        var (ok, message) = _backupRestore.TriggerBackup();
+        LogBackupAction("backup_create", message, ok);
+        return ok ? Ok(new { ok = true, message }) : BadRequest(new { ok = false, message });
+    }
+
+    [HttpPost("backup-restore/restore")]
+    public IActionResult RestoreBackup([FromBody] BackupRestoreRequest request)
+    {
+        var (ok, message) = _backupRestore.TriggerRestore(request.BackupId);
+        LogBackupAction("backup_restore", message, ok);
+        return ok ? Ok(new { ok = true, message }) : BadRequest(new { ok = false, message });
+    }
+
+    private void LogBackupAction(string action, string message, bool ok)
+    {
+        _audit.Log("modules", ok ? "info" : "warn", action,
+            AuditService.GetActor(HttpContext, _auth), AuditService.GetClientIp(HttpContext),
+            $"Linux-Monitor Backup : {message}", ok);
     }
 
     [HttpGet("ssh-monitor")]

@@ -43,7 +43,7 @@
 - **Administration sécurisée** :
   - Détection et exécution de **`apt upgrade`** en direct (verrouillé si auth désactivée).
   - Détection `/var/run/reboot-required` et actions **`reboot` / `shutdown`** (protégées par mot de passe admin + confirmation + audit + embed Discord).
-  - **Gestionnaire de modules Tools-Linux** (`SSH-Monitor` : install, update, uninstall, config, whitelist, contrôle service).
+  - **Gestionnaire de modules Tools-Linux** (`SSH-Monitor` et `Linux-Monitor-Backup` : installation, mise à jour, configuration et suppression ; sauvegardes planifiées et restauration).
   - **Assistant de premier démarrage** (`/api/setup/*`) strictement à usage unique, puis désactivé définitivement en `404`.
   - Suivi des versions GitHub (`vX.Y.Z`) + mise à jour web en 1 clic (`SelfUpdateService`).
 
@@ -193,7 +193,8 @@ Le mode maintenance affiche la page embarquée dans le Dashboard, renvoie `503` 
 | `GET` / `POST` | `/api/system/updates/status` · `/upgrade` | Statut live et lancement sécurisé de `apt upgrade` (auth obligatoire) |
 | `GET` | `/api/system/power/status` | Détection `/var/run/reboot-required` et paquets responsables |
 | `POST` | `/api/system/power/reboot` · `/shutdown` | Redémarrage / Extinction (auth + mot de passe + confirmation `REBOOT`/`SHUTDOWN`) |
-| `GET` | `/api/modules`, `/api/modules/ssh-monitor` | État des modules `Tools-Linux` et détails `SSH-Monitor` |
+| `GET` | `/api/modules`, `/api/modules/ssh-monitor`, `/api/modules/backup-restore` | Catalogue Tools-Linux et détails SSH-Monitor / sauvegardes |
+| `POST` / `PUT` | `/api/modules/backup-restore/{install,update,uninstall,backup,restore,config}` | Gestion des sauvegardes planifiées et restauration d'archives |
 | `POST` / `PUT` / `DELETE` | `/api/modules/ssh-monitor/*` | Install, update, uninstall, service control, config & whitelist IP |
 
 ### Flux temps réel WebSockets

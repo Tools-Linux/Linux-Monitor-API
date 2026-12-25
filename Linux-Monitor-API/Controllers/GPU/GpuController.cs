@@ -136,7 +136,7 @@ public class GpuController(ILogger<GpuController> logger) : ControllerBase
     {
         try
         {
-            return File.ReadAllText(path).Trim();
+            return System.IO.File.ReadAllText(path).Trim();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

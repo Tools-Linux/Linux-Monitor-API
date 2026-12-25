@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Linux_Monitor_API.Models.Alerts;
+using Linux_Monitor_API.Models.Network;
 using Linux_Monitor_API.Services.Audit;
 using Linux_Monitor_API.Services.Auth;
 using Linux_Monitor_API.Services.CPU;
