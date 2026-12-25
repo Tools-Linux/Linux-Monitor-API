@@ -613,7 +613,7 @@ public class DiscordAlertService : BackgroundService
 
         if (ddos?.Detected == true)
         {
-            triggered.Add(("ddos", "Activité DDoS potentielle",
+            triggered.Add(("ddos", "Anomalie réseau détectée",
                 $"{ddos.RxMbps:F1} Mbps entrants · {ddos.SynRecvConnections} connexions SYN_RECV",
                 $"{ddos.RxThresholdMbps:F0} Mbps / {ddos.SynThreshold} SYN",
                 true));
