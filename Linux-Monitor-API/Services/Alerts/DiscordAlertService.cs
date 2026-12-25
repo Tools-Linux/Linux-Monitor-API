@@ -9,6 +9,7 @@ using Linux_Monitor_API.Services.CPU;
 using Linux_Monitor_API.Services.Disk;
 using Linux_Monitor_API.Services.History;
 using Linux_Monitor_API.Services.Information;
+using Linux_Monitor_API.Services.Version;
 using Linux_Monitor_API.Services.Memory;
 using Linux_Monitor_API.Services.Modules;
 using Linux_Monitor_API.Services.Services;
@@ -42,6 +43,8 @@ public class DiscordAlertService : BackgroundService
     private readonly ModulesService _modulesService;
     private readonly AuditService _auditService;
     private readonly InformationServices _infoService;
+    private readonly VersionService _versionService;
+    private readonly ConcurrentDictionary<string, string> _notifiedVersions = new(StringComparer.Ordinal);
 
     private AlertConfig _config;
 
@@ -54,7 +57,8 @@ public class DiscordAlertService : BackgroundService
         SystemUpdatesService updatesService,
         ModulesService modulesService,
         AuditService auditService,
-        InformationServices infoService)
+        InformationServices infoService,
+        VersionService versionService)
     {
         _cpuServices = cpuServices;
         _memoryServices = memoryServices;
@@ -65,6 +69,7 @@ public class DiscordAlertService : BackgroundService
         _modulesService = modulesService;
         _auditService = auditService;
         _infoService = infoService;
+        _versionService = versionService;
 
         var dataDir = Environment.GetEnvironmentVariable("DATA_DIR");
         if (string.IsNullOrWhiteSpace(dataDir))
@@ -452,9 +457,12 @@ public class DiscordAlertService : BackgroundService
             try
             {
                 var cfg = GetConfig();
-                if (cfg.Enabled && IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl))
+                if (IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl))
                 {
-                    await CheckAndNotifyAsync(cfg, stoppingToken);
+                    if (cfg.Enabled)
+                        await CheckAndNotifyAsync(cfg, stoppingToken);
+
+                    await CheckAndNotifyUpdatesAsync(cfg, stoppingToken);
                 }
 
                 await CheckAndSendDailyDigestAsync(cfg, stoppingToken);
@@ -477,6 +485,61 @@ public class DiscordAlertService : BackgroundService
                 break;
             }
         }
+    }
+
+    private async Task CheckAndNotifyUpdatesAsync(AlertConfig cfg, CancellationToken ct)
+    {
+        var versions = await _versionService.GetVersionInfoAsync();
+        var available = new List<(string Name, ComponentVersionInfo Version)>();
+
+        if (versions.Api.UpdateAvailable && versions.Api.Latest is { } apiVersion &&
+            (!_notifiedVersions.TryGetValue("api", out var notifiedApi) || notifiedApi != apiVersion))
+        {
+            available.Add(("API", versions.Api));
+        }
+
+        if (versions.Dashboard.UpdateAvailable && versions.Dashboard.Latest is { } dashboardVersion &&
+            (!_notifiedVersions.TryGetValue("dashboard", out var notifiedDashboard) || notifiedDashboard != dashboardVersion))
+        {
+            available.Add(("Dashboard", versions.Dashboard));
+        }
+
+        if (available.Count == 0)
+            return;
+
+        var fields = available.Select(item => (object)new
+        {
+            name = $"Linux-Monitor {item.Name}",
+            value = $"Installée : **{item.Version.Current}**\nNouvelle version : **[{item.Version.Latest}]({item.Version.ReleaseUrl})**",
+            inline = false
+        });
+
+        var payload = new
+        {
+            username = "Linux-Monitor • Mises à jour",
+            embeds = new[]
+            {
+                new
+                {
+                    title = "Mise à jour Linux-Monitor disponible",
+                    description = $"Une nouvelle version est disponible sur **{Environment.MachineName}**.",
+                    color = 0x3B82F6,
+                    fields,
+                    footer = new { text = "Linux-Monitor • Détection automatique des versions" },
+                    timestamp = DateTimeOffset.UtcNow.ToString("O")
+                }
+            }
+        };
+
+        var (ok, message) = await PostToDiscordAsync(cfg.DiscordWebhookUrl, payload, ct);
+        if (!ok)
+        {
+            Console.Error.WriteLine($"Discord update notification failed: {message}");
+            return;
+        }
+
+        foreach (var item in available)
+            _notifiedVersions[item.Name == "API" ? "api" : "dashboard"] = item.Version.Latest!;
     }
 
     private async Task CheckAndSendDailyDigestAsync(AlertConfig cfg, CancellationToken ct)

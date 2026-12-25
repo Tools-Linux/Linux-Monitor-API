@@ -7,6 +7,7 @@ using Linux_Monitor_API.Services.Database;
 using Linux_Monitor_API.Services.Disk;
 using Linux_Monitor_API.Services.History;
 using Linux_Monitor_API.Services.Information;
+using Linux_Monitor_API.Services.Maintenance;
 using Linux_Monitor_API.Services.Logs;
 using Linux_Monitor_API.Services.Accounts;
 using Linux_Monitor_API.Services.Memory;
@@ -87,6 +88,7 @@ builder.Services.AddSingleton<VersionService>();
 builder.Services.AddSingleton<SelfUpdateService>();
 builder.Services.AddSingleton<AuthService>();
 builder.Services.AddSingleton<SystemUpdatesService>();
+builder.Services.AddSingleton<MaintenanceService>();
 
 builder.Services.AddSingleton<MetricsHistoryService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<MetricsHistoryService>());
@@ -137,6 +139,37 @@ app.Use(async (context, next) =>
 
 app.UseRouting();
 app.UseCors("Frontend");
+
+app.Use(async (context, next) =>
+{
+    var maintenance = context.RequestServices.GetRequiredService<MaintenanceService>();
+    var path = context.Request.Path;
+    var isHealthCheck = path.Equals("/api/health", StringComparison.OrdinalIgnoreCase);
+    var isVersionCheck = path.Equals("/api/version", StringComparison.OrdinalIgnoreCase) &&
+                         HttpMethods.IsGet(context.Request.Method);
+    var isMaintenancePage = path.Equals("/maintenance.html", StringComparison.OrdinalIgnoreCase);
+
+    if (!maintenance.IsEnabled || isHealthCheck || isVersionCheck || isMaintenancePage)
+    {
+        await next();
+        return;
+    }
+
+    context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+    context.Response.Headers["Retry-After"] = "120";
+    context.Response.Headers["Cache-Control"] = "no-cache, no-store, must-revalidate";
+
+    if (!path.StartsWithSegments("/api") && !path.StartsWithSegments("/ws") &&
+        maintenance.PagePath is { } pagePath && File.Exists(pagePath))
+    {
+        context.Response.ContentType = "text/html; charset=utf-8";
+        await context.Response.SendFileAsync(pagePath);
+        return;
+    }
+
+    context.Response.ContentType = "application/json";
+    await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Linux-Monitor est en maintenance. Réessayez dans quelques instants.\"}");
+});
 
 // Session authentication middleware for /api/* and /ws/* when login page is enabled
 app.Use(async (context, next) =>

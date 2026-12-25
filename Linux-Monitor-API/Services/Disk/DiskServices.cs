@@ -444,7 +444,7 @@ public class DiskServices
         string? requestedPath,
         int limit = 15)
     {
-        limit = Math.Clamp(limit, 5, 50);
+        limit = Math.Clamp(limit, 5, 100);
 
         var rawPath = string.IsNullOrWhiteSpace(requestedPath) ? "/" : requestedPath.Trim();
         if (rawPath.Contains('\0') || !rawPath.StartsWith('/'))
@@ -477,6 +477,7 @@ public class DiskServices
                 CreateNoWindow = true
             };
             psi.ArgumentList.Add("-x");
+            psi.ArgumentList.Add("--all");
             psi.ArgumentList.Add("-B1");
             psi.ArgumentList.Add("--max-depth=1");
             if (fullPath == "/")
@@ -542,12 +543,14 @@ public class DiskServices
                 totalBytes = entries.Sum(e => e.Bytes);
 
             var ordered = entries
-                .OrderByDescending(e => e.Bytes)
+                .OrderByDescending(e => Directory.Exists(e.Path))
+                .ThenByDescending(e => e.Bytes)
                 .Take(limit)
                 .Select(e => new DiskFolderEntry
                 {
                     Name = Path.GetFileName(e.Path) is { Length: > 0 } name ? name : e.Path,
                     Path = e.Path,
+                    IsDirectory = Directory.Exists(e.Path),
                     SizeBytes = e.Bytes,
                     SizeMB = Math.Round(e.Bytes / 1024.0 / 1024.0, 1),
                     SizeGB = Math.Round(e.Bytes / 1024.0 / 1024.0 / 1024.0, 2),

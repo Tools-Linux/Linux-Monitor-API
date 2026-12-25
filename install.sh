@@ -10,6 +10,7 @@ INSTALL_DIR="/opt/linux-monitor"
 SERVICE_NAME="linux-monitor"
 CLI_PATH="/usr/local/bin/linux-monitor"
 PORT="5000"
+MAINTENANCE_ACTION=""
 
 API_REPO_SLUG="Tools-Linux/Linux-Monitor-API"
 DASHBOARD_REPO_SLUG="Tools-Linux/Linux-Monitor-Dashboard"
@@ -19,6 +20,8 @@ API_FALLBACK_BRANCH="main"
 DASHBOARD_FALLBACK_BRANCH="master"
 
 ACTION=""
+CHANNEL="stable"
+PROGRESS_STEPS=7
 
 GREEN='\033[0;32m'
 BLUE='\033[0;34m'
@@ -33,22 +36,39 @@ ok()   { echo -e "${GREEN}[OK]${NC} $*"; }
 warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
 err()  { echo -e "${RED}[ERREUR]${NC} $*" >&2; exit 1; }
 
+progress() {
+  local step="$1"
+  local message="$2"
+  local width=24
+  local filled_count=$((step * width / PROGRESS_STEPS))
+  local empty_count=$((width - filled_count))
+  local filled empty
+  printf -v filled '%*s' "$filled_count" ''
+  printf -v empty '%*s' "$empty_count" ''
+  filled="${filled// /#}"
+  empty="${empty// /-}"
+  printf '%b[%s%s] %3d%% %s%b\n' "$CYAN" "$filled" "$empty" "$((step * 100 / PROGRESS_STEPS))" "$message" "$NC"
+}
+
 usage() {
   cat <<EOF
 Usage: sudo bash install.sh [action] [options]
 
 Actions (3 options) :
-  --install          Installe l'API et le Panel (dernière release vX.Y.Z)
-  --update           Met à jour l'API et le Panel vers la dernière release vX.Y.Z
+  --install          Installe l'API et le Panel depuis les dernières releases
+  --update           Met à jour l'API et le Panel depuis les dernières releases
   --remove           Supprime complètement Linux-Monitor (alias: --uninstall)
   --version          Affiche les versions installées et les dernières releases GitHub
+  --maintenance <on|off>
+                     Active ou désactive la page de maintenance
 
 Options :
   --port <PORT>      Port d'écoute HTTP (défaut: 5000)
   --dir <PATH>       Répertoire d'installation (défaut: /opt/linux-monitor)
+  --beta             Installe la dernière pré-release GitHub au lieu de la stable
   -h, --help         Affiche cette aide
 
-Sans argument, un menu interactif à 3 options est proposé.
+Sans argument, un menu interactif est proposé.
 EOF
 }
 
@@ -68,6 +88,17 @@ while [[ $# -gt 0 ]]; do
       ;;
     --version|version)
       ACTION="version"
+      shift
+      ;;
+    --maintenance)
+      MAINTENANCE_ACTION="${2:-}"
+      [[ "$MAINTENANCE_ACTION" == "on" || "$MAINTENANCE_ACTION" == "off" ]] \
+        || err "Utilisation : --maintenance on|off"
+      ACTION="maintenance"
+      shift 2
+      ;;
+    --beta)
+      CHANNEL="beta"
       shift
       ;;
     --port)
@@ -91,30 +122,41 @@ while [[ $# -gt 0 ]]; do
 done
 
 # ------------------------------------------------------------------------------
-# Résolution de la dernière version taguée (format vX.Y.Z) via GitHub Releases
+# Résolution de la dernière release GitHub, indépendamment dans chaque dépôt.
 # ------------------------------------------------------------------------------
-get_latest_tag() {
+get_release_tag() {
   local repo_slug="$1"
   local tag=""
+  local releases_url="https://api.github.com/repos/${repo_slug}/releases"
 
-  # 1. Priorité à la release GitHub "latest"
-  tag="$(curl -fsSL -H "User-Agent: Linux-Monitor-Installer" \
-    "https://api.github.com/repos/${repo_slug}/releases/latest" 2>/dev/null \
-    | grep -m1 '"tag_name"' \
-    | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/' || true)"
-
-  # 2. Repli sur le tag semver vX.Y.Z le plus récent
-  if [[ -z "$tag" ]]; then
-    tag="$(curl -fsSL -H "User-Agent: Linux-Monitor-Installer" \
-      "https://api.github.com/repos/${repo_slug}/tags?per_page=30" 2>/dev/null \
-      | grep '"name"' \
-      | sed -E 's/.*"name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/' \
-      | grep -E '^[vV][0-9]+\.[0-9]+\.[0-9]+$' \
-      | sort -V \
-      | tail -n 1 || true)"
+  if [[ "$CHANNEL" == "beta" ]]; then
+    if command -v jq >/dev/null 2>&1; then
+      tag="$(curl -fsSL --retry 2 --connect-timeout 10 --max-time 30 \
+        -H "Accept: application/vnd.github+json" \
+        -H "User-Agent: Linux-Monitor-Installer" \
+        "${releases_url}?per_page=100" \
+        | jq -r '[.[] | select(.prerelease and ( .draft | not )) | .tag_name][0] // empty' \
+        || true)"
+    fi
+  else
+    tag="$(curl -fsSL --retry 2 --connect-timeout 10 --max-time 30 \
+      -H "Accept: application/vnd.github+json" \
+      -H "User-Agent: Linux-Monitor-Installer" \
+      "https://api.github.com/repos/${repo_slug}/releases/latest" 2>/dev/null \
+      | sed -nE 's/^[[:space:]]*"tag_name":[[:space:]]*"([^"]+)".*/\1/p' \
+      | head -n 1 || true)"
   fi
 
-  echo "$tag"
+  if [[ -z "$tag" && "$CHANNEL" == "stable" ]] && command -v jq >/dev/null 2>&1; then
+    tag="$(curl -fsSL --retry 2 --connect-timeout 10 --max-time 30 \
+      -H "Accept: application/vnd.github+json" \
+      -H "User-Agent: Linux-Monitor-Installer" \
+      "https://api.github.com/repos/${repo_slug}/tags?per_page=100" \
+      | jq -r '.[].name | select(test("^[vV]?[0-9]+\\.[0-9]+\\.[0-9]+$"))' \
+      | sort -V | tail -n 1 || true)"
+  fi
+
+  printf '%s' "$tag"
 }
 
 show_versions() {
@@ -129,13 +171,14 @@ show_versions() {
   fi
 
   local latest_api latest_dash
-  latest_api="$(get_latest_tag "$API_REPO_SLUG")"
-  latest_dash="$(get_latest_tag "$DASHBOARD_REPO_SLUG")"
+  latest_api="$(get_release_tag "$API_REPO_SLUG")"
+  latest_dash="$(get_release_tag "$DASHBOARD_REPO_SLUG")"
 
   echo ""
   echo -e "${BOLD}=== Versions Linux-Monitor ===${NC}"
-  echo -e "  API (.NET 8)    : installée ${CYAN}${cur_api}${NC} | dernière ${GREEN}${latest_api:-indisponible}${NC}"
-  echo -e "  Panel Dashboard : installée ${CYAN}${cur_dash}${NC} | dernière ${GREEN}${latest_dash:-indisponible}${NC}"
+  echo -e "  Canal           : ${CYAN}${CHANNEL}${NC}"
+  echo -e "  API (.NET 8)    : installée ${CYAN}${cur_api}${NC} | disponible ${GREEN}${latest_api:-indisponible}${NC}"
+  echo -e "  Panel Dashboard : installé ${CYAN}${cur_dash}${NC} | disponible ${GREEN}${latest_dash:-indisponible}${NC}"
   if [[ -n "$latest_api" && "$cur_api" != "non installée" && "$cur_api" != "$latest_api" ]]; then
     echo -e "  ${YELLOW}→ Mise à jour API disponible : ${cur_api} → ${latest_api}${NC}"
   fi
@@ -157,15 +200,19 @@ if [[ -z "$ACTION" ]]; then
     echo -e "${GREEN}${BOLD}====================================================${NC}"
     echo -e "${GREEN}${BOLD}       Linux-Monitor — Gestionnaire Serveur         ${NC}"
     echo -e "${GREEN}${BOLD}====================================================${NC}"
-    echo "  1) Installer Linux-Monitor (API + Panel)"
-    echo "  2) Mettre à jour (vers la dernière version vX.Y.Z)"
-    echo "  3) Supprimer Linux-Monitor"
+    echo "  1) Installer Linux-Monitor (dernières versions stables)"
+    echo "  2) Installer Linux-Monitor (dernières versions bêta)"
+    echo "  3) Mettre à jour (dernières versions stables)"
+    echo "  4) Mettre à jour (dernières versions bêta)"
+    echo "  5) Supprimer Linux-Monitor"
     echo ""
-    read -r -p "Votre choix [1-3] : " choice < /dev/tty
+    read -r -p "Votre choix [1-5] : " choice < /dev/tty
     case "$choice" in
       1) ACTION="install" ;;
-      2) ACTION="update" ;;
-      3) ACTION="remove" ;;
+      2) ACTION="install"; CHANNEL="beta" ;;
+      3) ACTION="update" ;;
+      4) ACTION="update"; CHANNEL="beta" ;;
+      5) ACTION="remove" ;;
       *) err "Choix invalide : $choice" ;;
     esac
   else
@@ -176,6 +223,68 @@ fi
 
 if [[ "${EUID}" -ne 0 ]]; then
   err "Ce script doit être exécuté en root (ex: sudo bash install.sh --${ACTION})."
+fi
+
+send_discord_notification() {
+  local title="$1"
+  local description="$2"
+  local color="$3"
+  local config_file="${INSTALL_DIR}/data/alerts.json"
+
+  if [[ ! -r "$config_file" ]] || ! command -v jq >/dev/null 2>&1; then
+    warn "Notification Discord ignorée : configuration ou jq indisponible."
+    return 1
+  fi
+
+  local webhook
+  webhook="$(jq -r '.discordWebhookUrl // empty' "$config_file")"
+  if [[ -z "$webhook" ]]; then
+    warn "Notification Discord ignorée : aucun webhook configuré."
+    return 1
+  fi
+
+  local payload
+  payload="$(jq -n \
+    --arg title "$title" \
+    --arg description "$description" \
+    --arg host "$(hostname)" \
+    --argjson color "$color" \
+    '{username:"Linux-Monitor",embeds:[{title:$title,description:($description + " • " + $host),color:$color,timestamp:(now|todate)}]}')"
+  if ! curl -fsS --connect-timeout 5 --max-time 10 \
+      -H "Content-Type: application/json" -d "$payload" "$webhook" >/dev/null; then
+    warn "Impossible d'envoyer la notification Discord."
+    return 1
+  fi
+}
+
+set_maintenance() {
+  local marker="${INSTALL_DIR}/data/maintenance.enabled"
+  mkdir -p "${INSTALL_DIR}/data"
+
+  if [[ "$MAINTENANCE_ACTION" == "on" ]]; then
+    if [[ -e "$marker" ]]; then
+      log "Le mode maintenance est déjà actif."
+      return 0
+    fi
+    : > "$marker"
+    chmod 600 "$marker"
+    ok "Mode maintenance activé."
+    send_discord_notification "Maintenance activée" "Le panel Linux-Monitor est temporairement indisponible." 16096779 || true
+    return 0
+  fi
+
+  if [[ ! -e "$marker" ]]; then
+    log "Le mode maintenance est déjà désactivé."
+    return 0
+  fi
+  rm -f "$marker"
+  ok "Mode maintenance désactivé."
+  send_discord_notification "Maintenance terminée" "Le panel Linux-Monitor est de nouveau disponible." 1096065 || true
+}
+
+if [[ "$ACTION" == "maintenance" ]]; then
+  set_maintenance
+  exit 0
 fi
 
 # ------------------------------------------------------------------------------
@@ -207,7 +316,7 @@ install_packages() {
     log "Vérification des paquets APT..."
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y -qq curl git ca-certificates gnupg
+    apt-get install -y -qq curl git jq ca-certificates gnupg
 
     if ! command -v node >/dev/null 2>&1 || [[ "$(node -v | tr -d 'v' | cut -d. -f1)" -lt 18 ]]; then
       log "Installation de Node.js 20 LTS..."
@@ -229,10 +338,10 @@ install_packages() {
     fi
   elif command -v dnf >/dev/null 2>&1; then
     log "Installation des dépendances via DNF..."
-    dnf install -y git curl nodejs npm dotnet-sdk-8.0
+    dnf install -y git curl jq nodejs npm dotnet-sdk-8.0
   else
     warn "Gestionnaire de paquets non reconnu (apt/dnf). Vérification des outils existants..."
-    for cmd in git curl node npm dotnet; do
+    for cmd in git curl jq node npm dotnet; do
       command -v "$cmd" >/dev/null 2>&1 || err "Outil requis introuvable : $cmd"
     done
   fi
@@ -254,7 +363,8 @@ sync_repo_to_ref() {
   fi
 
   if [[ "$is_tag" == "true" ]]; then
-    git -C "$target_dir" checkout --force "tags/${ref}"
+    git -C "$target_dir" checkout --force "tags/${ref}" \
+      || err "Le tag ${ref} n'existe pas dans ${repo_url}"
   else
     git -C "$target_dir" checkout --force "$ref"
     git -C "$target_dir" reset --hard "origin/${ref}"
@@ -284,6 +394,17 @@ case "\${1:-help}" in
     shift || true
     exec bash "\${INSTALL_DIR}/install.sh" --remove "\$@"
     ;;
+  maintenance)
+    case "\${2:-}" in
+      on|off)
+        exec bash "\${INSTALL_DIR}/install.sh" --maintenance "\$2"
+        ;;
+      *)
+        echo "Usage : sudo linux-monitor maintenance <on|off>"
+        exit 2
+        ;;
+    esac
+    ;;
   status)
     systemctl status "\$SERVICE_NAME" --no-pager
     ;;
@@ -297,7 +418,8 @@ case "\${1:-help}" in
   *)
     echo "Commandes disponibles :"
     echo "  linux-monitor version    Affiche les versions API & Panel (installée vs latest)"
-    echo "  linux-monitor update     Met à jour vers la dernière release vX.Y.Z"
+    echo "  linux-monitor update     Met à jour depuis les dernières releases (option : --beta)"
+    echo "  linux-monitor maintenance Active ou désactive la page de maintenance"
     echo "  linux-monitor remove     Supprime Linux-Monitor du serveur"
     echo "  linux-monitor status     Statut du service systemd"
     echo "  linux-monitor restart    Redémarre le service"
@@ -309,7 +431,7 @@ EOF
 }
 
 # ------------------------------------------------------------------------------
-# Actions 1 & 2 : INSTALLER ou METTRE À JOUR (sur les tags latest vX.Y.Z)
+# Actions 1 & 2 : INSTALLER ou METTRE À JOUR
 # ------------------------------------------------------------------------------
 if [[ "$ACTION" == "update" ]]; then
   if [[ ! -d "$INSTALL_DIR" ]]; then
@@ -327,16 +449,43 @@ if [[ "$ACTION" == "update" ]]; then
   fi
 fi
 
+UPDATE_STARTED=false
+UPDATE_OWNS_MAINTENANCE=false
+finish_update() {
+  local exit_code="$?"
+  trap - EXIT
+
+  if [[ "$UPDATE_STARTED" == "true" ]]; then
+    if [[ "$UPDATE_OWNS_MAINTENANCE" == "true" ]]; then
+      rm -f "${INSTALL_DIR}/data/maintenance.enabled"
+    fi
+
+    if [[ "$exit_code" -eq 0 ]]; then
+      send_discord_notification "Mise à jour terminée" "Linux-Monitor a été mis à jour avec succès." 1096065 || true
+    else
+      send_discord_notification "Échec de la mise à jour" "La mise à jour Linux-Monitor a échoué (code ${exit_code})." 15680580 || true
+    fi
+  fi
+
+  exit "$exit_code"
+}
+
+progress 1 "Vérification et installation des dépendances système"
 install_packages
 ok "Dépendances prêtes : node $(node -v), dotnet $(dotnet --version)"
 
-LATEST_API_TAG="$(get_latest_tag "$API_REPO_SLUG")"
-LATEST_DASH_TAG="$(get_latest_tag "$DASHBOARD_REPO_SLUG")"
+progress 2 "Recherche des dernières releases ${CHANNEL}"
+LATEST_API_TAG="$(get_release_tag "$API_REPO_SLUG")"
+LATEST_DASH_TAG="$(get_release_tag "$DASHBOARD_REPO_SLUG")"
+
+if [[ "$CHANNEL" == "beta" ]]; then
+  [[ -n "$LATEST_API_TAG" ]] || err "Aucune pré-release GitHub disponible pour l'API."
+  [[ -n "$LATEST_DASH_TAG" ]] || err "Aucune pré-release GitHub disponible pour le Dashboard."
+fi
 
 if [[ -n "$LATEST_API_TAG" ]]; then
   API_REF="$LATEST_API_TAG"
   API_IS_TAG="true"
-  ok "Version latest API détectée : ${LATEST_API_TAG}"
 else
   API_REF="$API_FALLBACK_BRANCH"
   API_IS_TAG="false"
@@ -346,41 +495,69 @@ fi
 if [[ -n "$LATEST_DASH_TAG" ]]; then
   DASH_REF="$LATEST_DASH_TAG"
   DASH_IS_TAG="true"
-  ok "Version latest Panel détectée : ${LATEST_DASH_TAG}"
 else
   DASH_REF="$DASHBOARD_FALLBACK_BRANCH"
   DASH_IS_TAG="false"
   warn "Aucun tag vX.Y.Z trouvé pour le Panel, utilisation de la branche ${DASHBOARD_FALLBACK_BRANCH}."
 fi
+ok "API : ${API_REF} · Dashboard : ${DASH_REF}"
 
 mkdir -p "$INSTALL_DIR/src" "$INSTALL_DIR/data" "$INSTALL_DIR/publish"
 
+if [[ "$ACTION" == "update" ]]; then
+  UPDATE_STARTED=true
+  if [[ ! -e "${INSTALL_DIR}/data/maintenance.enabled" ]]; then
+    : > "${INSTALL_DIR}/data/maintenance.enabled"
+    chmod 600 "${INSTALL_DIR}/data/maintenance.enabled"
+    UPDATE_OWNS_MAINTENANCE=true
+    send_discord_notification "Maintenance activée" "Linux-Monitor est en maintenance pendant une mise à jour." 16096779 || true
+  fi
+  send_discord_notification "Mise à jour démarrée" "Une mise à jour Linux-Monitor est en cours." 3900150 || true
+  trap finish_update EXIT
+fi
+
+progress 3 "Téléchargement des versions API et Dashboard"
 sync_repo_to_ref "$API_REPO" "$INSTALL_DIR/src/api" "$API_REF" "$API_IS_TAG"
 sync_repo_to_ref "$DASHBOARD_REPO" "$INSTALL_DIR/src/dashboard" "$DASH_REF" "$DASH_IS_TAG"
 
-# Conserver une copie locale du script pour les futures commandes `linux-monitor update`
-if [[ -f "$INSTALL_DIR/src/api/install.sh" ]]; then
-  cp "$INSTALL_DIR/src/api/install.sh" "$INSTALL_DIR/install.sh"
+RESOLVED_API_VER="$API_REF"
+RESOLVED_DASH_VER="$DASH_REF"
+if [[ "$API_IS_TAG" != "true" ]]; then
+  RESOLVED_API_VER="${API_REF}-$(git -C "$INSTALL_DIR/src/api" rev-parse --short HEAD)"
+fi
+if [[ "$DASH_IS_TAG" != "true" ]]; then
+  RESOLVED_DASH_VER="${DASH_REF}-$(git -C "$INSTALL_DIR/src/dashboard" rev-parse --short HEAD)"
+fi
+
+# Conserver le script du Dashboard sélectionné pour les futures mises à jour,
+# y compris lorsque l'API sélectionnée est une ancienne release.
+if [[ -f "$INSTALL_DIR/src/dashboard/install.sh" ]]; then
+  cp "$INSTALL_DIR/src/dashboard/install.sh" "$INSTALL_DIR/install.sh"
   chmod +x "$INSTALL_DIR/install.sh"
 fi
 
-log "Compilation du Dashboard (${DASH_REF})..."
+progress 4 "Installation des dépendances et compilation du Dashboard ${RESOLVED_DASH_VER}"
+log "Compilation du Dashboard (${RESOLVED_DASH_VER})..."
 cd "$INSTALL_DIR/src/dashboard"
 npm ci --no-audit --no-fund || npm install --no-audit --no-fund
 npm run build
 ok "Dashboard compilé."
 
-log "Compilation et publication de l'API .NET 8 (${API_REF})..."
+progress 5 "Compilation et publication de l'API ${RESOLVED_API_VER}"
+log "Compilation et publication de l'API .NET 8 (${RESOLVED_API_VER})..."
 dotnet publish "$INSTALL_DIR/src/api/Linux-Monitor-API/Linux-Monitor-API.csproj" \
   -c Release \
   -o "$INSTALL_DIR/publish"
 
 rm -rf "$INSTALL_DIR/publish/wwwroot"
 cp -r "$INSTALL_DIR/src/dashboard/dist" "$INSTALL_DIR/publish/wwwroot"
+if [[ -f "$INSTALL_DIR/src/dashboard/maintenance.html" ]]; then
+  cp "$INSTALL_DIR/src/dashboard/maintenance.html" "$INSTALL_DIR/publish/wwwroot/maintenance.html"
+elif [[ -f "$INSTALL_DIR/src/api/maintenance.html" ]]; then
+  cp "$INSTALL_DIR/src/api/maintenance.html" "$INSTALL_DIR/publish/wwwroot/maintenance.html"
+fi
 
 # Enregistrer les versions installées (pour le panel web & la CLI SSH)
-RESOLVED_DASH_VER="${LATEST_DASH_TAG:-v1.0.0}"
-RESOLVED_API_VER="${LATEST_API_TAG:-v1.0.0}"
 cat > "$INSTALL_DIR/publish/wwwroot/version.json" <<EOF
 {
   "version": "${RESOLVED_DASH_VER}"
@@ -395,6 +572,7 @@ EOF
 install_cli_helper
 ok "CLI SSH installée : ${CLI_PATH}"
 
+progress 6 "Configuration du service et de la commande linux-monitor"
 if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
   log "Configuration du service systemd (${SERVICE_NAME}.service)..."
   cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
@@ -429,6 +607,7 @@ fi
 SERVER_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 SERVER_IP="${SERVER_IP:-localhost}"
 
+progress 7 "Installation terminée"
 echo ""
 echo -e "${GREEN}======================================================================${NC}"
 if [[ "$ACTION" == "update" ]]; then
@@ -438,6 +617,7 @@ else
 fi
 echo -e "${GREEN}======================================================================${NC}"
 echo -e "  Panel & API   : ${BLUE}http://${SERVER_IP}:${PORT}${NC}"
+echo -e "  Canal         : ${CYAN}${CHANNEL}${NC}"
 echo -e "  Version API   : ${CYAN}${RESOLVED_API_VER}${NC}"
 echo -e "  Version Panel : ${CYAN}${RESOLVED_DASH_VER}${NC}"
 echo -e "  Données       : ${INSTALL_DIR}/data (conservées lors des MAJ)"

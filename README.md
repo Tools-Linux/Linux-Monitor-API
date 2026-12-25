@@ -37,6 +37,7 @@
   - Table `panel_sessions` pour le suivi et la révocation individuelle ou globale des sessions.
 - **Alertes Discord (Webhook Embed)** :
   - Alertes seuils ressources (CPU, RAM, Disque, Température, services en échec) avec cooldown.
+  - Notification Discord lorsqu'une nouvelle version de l'API ou du Dashboard est détectée.
   - **Surveillance des commandes sensibles** en arrière-plan (12 règles intégrées + règles personnalisées + masquage des secrets + protection anti-ReDoS).
   - **Rapport quotidien (Daily Digest)** planifiable avec sélection du **fuseau horaire IANA** (`Europe/Paris`, `America/Toronto`, `UTC`, etc.) + déclenchement manuel.
 - **Administration sécurisée** :
@@ -51,30 +52,38 @@
 ## Compatibilité OS
 
 - **Support complet (100 %)** : Debian 11/12/13, Ubuntu 20.04/22.04/24.04+, Proxmox VE, Raspberry Pi OS (64-bit) — architectures **x86_64** et **ARM64**.
-- **Support partiel** : Fedora / Rocky / AlmaLinux / RHEL (`dnf`), Arch Linux, conteneurs Docker/LXC (sans `systemd` ni `apt`, les replis natifs `/proc` prennent le relais).
+- **Support partiel** : Fedora / Rocky / AlmaLinux / RHEL (`dnf`), Arch Linux, conteneurs Docker/LXC (sans `systemd` ni `apt`, les replis natifs `/proc` prennent le relais). Les distributions sans gestionnaire `apt` ou `dnf` doivent fournir `git`, `curl`, `jq`, Node.js 18+ et le SDK .NET 8.
 
 ---
 
 ## Installation, Mise à jour & Suppression (`install.sh`)
 
-Le script `install.sh` installe automatiquement **Linux-Monitor-API** et **Linux-Monitor-Dashboard** depuis les dernières releases GitHub taguées (`vX.Y.Z`).
+Le script `install.sh` installe automatiquement **Linux-Monitor-API** et **Linux-Monitor-Dashboard** depuis la dernière release de chaque dépôt GitHub. Les deux versions sont résolues indépendamment. L'option `--beta` sélectionne les pré-releases GitHub et une barre de progression indique les principales étapes.
 
-### Menu interactif (3 options : Installer / Mise à jour / Supprimer)
+### Menu interactif
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Tools-Linux/Linux-Monitor-API/main/install.sh | sudo bash
 ```
 
+Le menu propose l'installation ou la mise à jour en version stable ou bêta, ainsi que la suppression. Les mises à jour affichent une progression, activent temporairement la page de maintenance et restaurent l'état précédent même si la commande échoue.
+
 ### Commandes directes
 
 ```bash
-# 1. Installer (dernière release vX.Y.Z)
+# Installer depuis les dernières releases stables
 curl -fsSL https://raw.githubusercontent.com/Tools-Linux/Linux-Monitor-API/main/install.sh | sudo bash -s -- --install
 
-# 2. Mettre à jour vers la dernière release vX.Y.Z (conserve /opt/linux-monitor/data)
+# Installer les dernières pré-releases bêta
+curl -fsSL https://raw.githubusercontent.com/Tools-Linux/Linux-Monitor-API/main/install.sh | sudo bash -s -- --install --beta
+
+# Mettre à jour en stable (conserve /opt/linux-monitor/data)
 curl -fsSL https://raw.githubusercontent.com/Tools-Linux/Linux-Monitor-API/main/install.sh | sudo bash -s -- --update
 
-# 3. Supprimer complètement Linux-Monitor du serveur
+# Mettre à jour en bêta
+curl -fsSL https://raw.githubusercontent.com/Tools-Linux/Linux-Monitor-API/main/install.sh | sudo bash -s -- --update --beta
+
+# Supprimer complètement Linux-Monitor du serveur
 curl -fsSL https://raw.githubusercontent.com/Tools-Linux/Linux-Monitor-API/main/install.sh | sudo bash -s -- --remove
 ```
 
@@ -91,6 +100,15 @@ linux-monitor version
 # ou directement :
 dotnet /opt/linux-monitor/publish/Linux-Monitor-API.dll --version
 ```
+
+### Mode maintenance en SSH
+
+```bash
+sudo linux-monitor maintenance on
+sudo linux-monitor maintenance off
+```
+
+Le mode maintenance affiche la page embarquée dans le Dashboard, renvoie `503` aux autres routes et notifie Discord lorsque le webhook est configuré. Les mises à jour lancées par SSH ou depuis le panel activent automatiquement la maintenance pendant le déploiement.
 
 ---
 
