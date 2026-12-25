@@ -194,7 +194,8 @@ Le mode maintenance affiche la page embarquée dans le Dashboard, renvoie `503` 
 | `GET` | `/api/system/power/status` | Détection `/var/run/reboot-required` et paquets responsables |
 | `POST` | `/api/system/power/reboot` · `/shutdown` | Redémarrage / Extinction (auth + mot de passe + confirmation `REBOOT`/`SHUTDOWN`) |
 | `GET` | `/api/modules`, `/api/modules/ssh-monitor`, `/api/modules/backup-restore` | Catalogue Tools-Linux et détails SSH-Monitor / sauvegardes |
-| `POST` / `PUT` | `/api/modules/backup-restore/{install,update,uninstall,backup,restore,config}` | Gestion des sauvegardes planifiées et restauration d'archives |
+| `GET` | `/api/modules/backup-restore/export/{backupId}` | Téléchargement authentifié d'une archive de sauvegarde |
+| `POST` / `PUT` | `/api/modules/backup-restore/{install,update,uninstall,backup,restore,config}` | Gestion des sauvegardes, activation du minuteur automatique et restauration |
 | `POST` / `PUT` / `DELETE` | `/api/modules/ssh-monitor/*` | Install, update, uninstall, service control, config & whitelist IP |
 
 ### Flux temps réel WebSockets

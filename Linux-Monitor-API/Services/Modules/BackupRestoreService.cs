@@ -172,6 +172,39 @@ public sealed class BackupRestoreService(ILogger<BackupRestoreService> logger)
         return (true, $"Restauration de {backupId} démarrée.");
     }
 
+    public async Task<FileStream?> OpenBackupArchiveAsync(string backupId)
+    {
+        if (!SafeBackupId.IsMatch(backupId))
+            return null;
+
+        var config = await ReadConfigAsync();
+        if (!Path.IsPathFullyQualified(config.Destination))
+            return null;
+
+        var destination = Path.GetFullPath(config.Destination);
+        if (destination == Path.GetPathRoot(destination) ||
+            !Directory.Exists(destination) ||
+            (File.GetAttributes(destination) & FileAttributes.ReparsePoint) != 0)
+            return null;
+
+        var archivePath = Path.GetFullPath(Path.Combine(destination, backupId));
+        var destinationPrefix = Path.EndsInDirectorySeparator(destination)
+            ? destination
+            : destination + Path.DirectorySeparatorChar;
+        if (!archivePath.StartsWith(destinationPrefix, StringComparison.Ordinal) ||
+            !File.Exists(archivePath) ||
+            (File.GetAttributes(archivePath) & FileAttributes.ReparsePoint) != 0)
+            return null;
+
+        return new FileStream(
+            archivePath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            bufferSize: 64 * 1024,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+    }
+
     public async Task<(bool Ok, string Message, BackupRestoreConfig Config)> UpdateConfigAsync(
         BackupRestoreConfigRequest request)
     {
@@ -196,6 +229,13 @@ public sealed class BackupRestoreService(ILogger<BackupRestoreService> logger)
             var args = new List<string> { "configure", "--sources-json",
                 JsonSerializer.Serialize(request.Sources), "--destination", request.Destination, "--retention", request.Retention.ToString(),
                 "--schedule", request.Schedule };
+            var supportsEnabledConfig = SupportsEnabledConfig();
+            if (supportsEnabledConfig)
+            {
+                args.Add("--enabled");
+                args.Add(request.Enabled ? "true" : "false");
+            }
+
             var (code, output, error) = await RunCaptureAsync(args.ToArray());
             if (code != 0)
             {
@@ -204,6 +244,13 @@ public sealed class BackupRestoreService(ILogger<BackupRestoreService> logger)
             }
 
             var updated = JsonSerializer.Deserialize<BackupRestoreConfig>(output, JsonOptions) ?? request.ToConfig();
+            updated.Enabled = request.Enabled;
+            if (!supportsEnabledConfig)
+            {
+                await SetAutomaticTimerAsync(request.Enabled);
+                await PersistBackupConfigAsync(updated);
+            }
+
             FinishTask("succeeded", "Configuration de sauvegarde enregistrée.");
             return (true, "Configuration enregistrée.", updated);
         }
@@ -296,6 +343,65 @@ public sealed class BackupRestoreService(ILogger<BackupRestoreService> logger)
         var stderrTask = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync();
         return (process.ExitCode, await stdoutTask, await stderrTask);
+    }
+
+    private static bool SupportsEnabledConfig()
+    {
+        if (!File.Exists(VersionPath))
+            return false;
+        var match = Regex.Match(File.ReadAllText(VersionPath).Trim(), @"\d+\.\d+\.\d+");
+        return System.Version.TryParse(match.Value, out var version) &&
+            version.CompareTo(new System.Version(1, 1, 0)) >= 0;
+    }
+
+    private static async Task SetAutomaticTimerAsync(bool enabled)
+    {
+        var args = new[]
+        {
+            enabled ? "enable" : "disable",
+            "--now",
+            "linux-monitor-backup.timer"
+        };
+        var (code, output, error) = await RunCaptureCommandAsync("systemctl", args);
+        if (code != 0)
+        {
+            var detail = !string.IsNullOrWhiteSpace(error)
+                ? error.Trim()
+                : !string.IsNullOrWhiteSpace(output)
+                    ? output.Trim()
+                    : $"systemctl {args[0]} failed with exit code {code}.";
+            throw new InvalidOperationException(detail);
+        }
+    }
+
+    private static async Task PersistBackupConfigAsync(BackupRestoreConfig config)
+    {
+        var tempPath = ConfigPath + ".tmp";
+        var jsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true };
+        var streamOptions = new FileStreamOptions
+        {
+            Mode = FileMode.Create,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+            Options = FileOptions.Asynchronous
+        };
+        if (!OperatingSystem.IsWindows())
+            streamOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+
+        try
+        {
+            await using (var stream = new FileStream(tempPath, streamOptions))
+            {
+                await JsonSerializer.SerializeAsync(stream, config, jsonOptions);
+                await stream.FlushAsync();
+            }
+            File.Move(tempPath, ConfigPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+                File.Delete(tempPath);
+        }
     }
 
     private async Task<(string? Version, string Url)> GetLatestVersionAsync(bool forceRefresh)
@@ -437,6 +543,7 @@ internal static class BackupRestoreConfigExtensions
 {
     public static BackupRestoreConfig ToConfig(this BackupRestoreConfigRequest request) => new()
     {
+        Enabled = request.Enabled,
         Sources = [.. request.Sources],
         Destination = request.Destination,
         Retention = request.Retention,

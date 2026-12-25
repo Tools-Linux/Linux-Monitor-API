@@ -150,6 +150,17 @@ public class ModulesController : ControllerBase
         return ok ? Ok(new { ok = true, message }) : BadRequest(new { ok = false, message });
     }
 
+    [HttpGet("backup-restore/export/{backupId}")]
+    public async Task<IActionResult> ExportBackup(string backupId)
+    {
+        var archive = await _backupRestore.OpenBackupArchiveAsync(backupId);
+        if (archive is null)
+            return NotFound(new { ok = false, message = "Archive introuvable." });
+
+        LogBackupAction("backup_export", $"Export de {backupId}.", true);
+        return File(archive, "application/gzip", backupId, enableRangeProcessing: true);
+    }
+
     private void LogBackupAction(string action, string message, bool ok)
     {
         _audit.Log("modules", ok ? "info" : "warn", action,
