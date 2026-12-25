@@ -6,6 +6,9 @@ public class AlertThresholds
     public double Memory { get; set; } = 90;
     public double Disk { get; set; } = 80;
     public double Temp { get; set; } = 75;
+    public double DdosRxMbps { get; set; } = 1000;
+    public int DdosSynConnections { get; set; } = 100;
+    public bool NotifyDdos { get; set; } = true;
     public bool NotifyFailedServices { get; set; } = true;
 }
 

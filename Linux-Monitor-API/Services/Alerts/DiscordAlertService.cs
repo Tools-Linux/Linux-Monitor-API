@@ -14,6 +14,7 @@ using Linux_Monitor_API.Services.Memory;
 using Linux_Monitor_API.Services.Modules;
 using Linux_Monitor_API.Services.Services;
 using Linux_Monitor_API.Services.SystemUpdates;
+using Linux_Monitor_API.Services.Network;
 
 namespace Linux_Monitor_API.Services.Alerts;
 
@@ -40,6 +41,7 @@ public class DiscordAlertService : BackgroundService
     private readonly ServicesManager _servicesManager;
     private readonly MetricsHistoryService _historyService;
     private readonly SystemUpdatesService _updatesService;
+    private readonly NetworkServices _networkServices;
     private readonly ModulesService _modulesService;
     private readonly AuditService _auditService;
     private readonly InformationServices _infoService;
@@ -55,6 +57,7 @@ public class DiscordAlertService : BackgroundService
         ServicesManager servicesManager,
         MetricsHistoryService historyService,
         SystemUpdatesService updatesService,
+        NetworkServices networkServices,
         ModulesService modulesService,
         AuditService auditService,
         InformationServices infoService,
@@ -66,6 +69,7 @@ public class DiscordAlertService : BackgroundService
         _servicesManager = servicesManager;
         _historyService = historyService;
         _updatesService = updatesService;
+        _networkServices = networkServices;
         _modulesService = modulesService;
         _auditService = auditService;
         _infoService = infoService;
@@ -176,6 +180,9 @@ public class DiscordAlertService : BackgroundService
                     Memory = Math.Clamp(incoming.Thresholds?.Memory ?? 90, 10, 100),
                     Disk = Math.Clamp(incoming.Thresholds?.Disk ?? 80, 10, 100),
                     Temp = Math.Clamp(incoming.Thresholds?.Temp ?? 75, 30, 120),
+                    DdosRxMbps = Math.Clamp(incoming.Thresholds?.DdosRxMbps ?? 1000, 10, 100000),
+                    DdosSynConnections = Math.Clamp(incoming.Thresholds?.DdosSynConnections ?? 100, 10, 100000),
+                    NotifyDdos = incoming.Thresholds?.NotifyDdos ?? true,
                     NotifyFailedServices = incoming.Thresholds?.NotifyFailedServices ?? true
                 },
                 SensitiveCommands = new SensitiveCommandsConfig
@@ -570,6 +577,13 @@ public class DiscordAlertService : BackgroundService
         var cpu = await _cpuServices.Get();
         var mem = await _memoryServices.GetAsync();
         var disk = await _diskServices.Get();
+        DdosStatus? ddos = null;
+        if (cfg.Thresholds.NotifyDdos)
+        {
+            ddos = _networkServices.GetDdosStatus(
+                cfg.Thresholds.DdosRxMbps,
+                cfg.Thresholds.DdosSynConnections);
+        }
         var services = cfg.Thresholds.NotifyFailedServices
             ? await _servicesManager.GetServicesSnapshotAsync()
             : null;
@@ -594,6 +608,14 @@ public class DiscordAlertService : BackgroundService
         if (cpu.TempCpu.HasValue && cpu.TempCpu.Value >= cfg.Thresholds.Temp)
         {
             triggered.Add(("temp", "Température CPU élevée", $"{cpu.TempCpu.Value:F1}°C", $"{cfg.Thresholds.Temp:F0}°C", cpu.TempCpu.Value >= 85));
+        }
+
+        if (ddos?.Detected == true)
+        {
+            triggered.Add(("ddos", "Activité DDoS potentielle",
+                $"{ddos.RxMbps:F1} Mbps entrants · {ddos.SynRecvConnections} connexions SYN_RECV",
+                $"{ddos.RxThresholdMbps:F0} Mbps / {ddos.SynThreshold} SYN",
+                true));
         }
 
         if (services != null && services.Failed > 0)
@@ -746,6 +768,9 @@ public class DiscordAlertService : BackgroundService
                 Memory = src.Thresholds.Memory,
                 Disk = src.Thresholds.Disk,
                 Temp = src.Thresholds.Temp,
+                DdosRxMbps = src.Thresholds.DdosRxMbps,
+                DdosSynConnections = src.Thresholds.DdosSynConnections,
+                NotifyDdos = src.Thresholds.NotifyDdos,
                 NotifyFailedServices = src.Thresholds.NotifyFailedServices
             },
             SensitiveCommands = new SensitiveCommandsConfig
