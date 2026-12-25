@@ -99,6 +99,67 @@ public class NetworkServices
 
     public Task<List<NetworkInterfaceInfo>> GetNetworkAsync() => Task.FromResult(GetSnapshot());
 
+    public DdosStatus GetDdosStatus(double rxThresholdMbps = 1000, int synThreshold = 100)
+    {
+        rxThresholdMbps = Math.Clamp(rxThresholdMbps, 10, 100000);
+        synThreshold = Math.Clamp(synThreshold, 10, 100000);
+
+        var interfaces = GetSnapshot();
+        var rxMbps = interfaces
+            .Where(i => i.Name != "lo" && i.Status == "up")
+            .Sum(i => i.RxMbps);
+        var txMbps = interfaces
+            .Where(i => i.Name != "lo" && i.Status == "up")
+            .Sum(i => i.TxMbps);
+
+        var synRecv = CountTcpState("06");
+        var trafficSuspected = rxMbps >= rxThresholdMbps;
+        var synSuspected = synRecv >= synThreshold;
+        var detected = trafficSuspected && synSuspected
+            || synRecv >= synThreshold * 3
+            || rxMbps >= rxThresholdMbps * 3;
+        var level = detected ? "critical" : trafficSuspected || synSuspected ? "warning" : "normal";
+
+        var summary = detected
+            ? "Activité réseau anormale potentiellement distribuée détectée."
+            : trafficSuspected || synSuspected
+                ? "Anomalie réseau détectée, surveillance renforcée."
+                : "Aucune anomalie réseau significative détectée.";
+
+        return new DdosStatus
+        {
+            Detected = detected,
+            Level = level,
+            RxMbps = Math.Round(rxMbps, 2),
+            TxMbps = Math.Round(txMbps, 2),
+            SynRecvConnections = synRecv,
+            RxThresholdMbps = rxThresholdMbps,
+            SynThreshold = synThreshold,
+            Summary = summary
+        };
+    }
+
+    private static int CountTcpState(string stateHex)
+    {
+        var count = 0;
+        foreach (var path in new[] { "/proc/net/tcp", "/proc/net/tcp6" })
+        {
+            if (!File.Exists(path)) continue;
+            try
+            {
+                foreach (var line in File.ReadLines(path).Skip(1))
+                {
+                    var columns = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+                    if (columns.Length >= 4 &&
+                        columns[3].Equals(stateHex, StringComparison.OrdinalIgnoreCase))
+                        count++;
+                }
+            }
+            catch { }
+        }
+        return count;
+    }
+
     // --------------------------------------------------------------------------
     // Ports ouverts en écoute (ss -tulpn avec repli natif /proc/net + /proc/pid)
     // --------------------------------------------------------------------------

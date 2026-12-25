@@ -3,16 +3,19 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Linux_Monitor_API.Models.Alerts;
+using Linux_Monitor_API.Models.Network;
 using Linux_Monitor_API.Services.Audit;
 using Linux_Monitor_API.Services.Auth;
 using Linux_Monitor_API.Services.CPU;
 using Linux_Monitor_API.Services.Disk;
 using Linux_Monitor_API.Services.History;
 using Linux_Monitor_API.Services.Information;
+using Linux_Monitor_API.Services.Version;
 using Linux_Monitor_API.Services.Memory;
 using Linux_Monitor_API.Services.Modules;
 using Linux_Monitor_API.Services.Services;
 using Linux_Monitor_API.Services.SystemUpdates;
+using Linux_Monitor_API.Services.Network;
 
 namespace Linux_Monitor_API.Services.Alerts;
 
@@ -39,9 +42,12 @@ public class DiscordAlertService : BackgroundService
     private readonly ServicesManager _servicesManager;
     private readonly MetricsHistoryService _historyService;
     private readonly SystemUpdatesService _updatesService;
+    private readonly NetworkServices _networkServices;
     private readonly ModulesService _modulesService;
     private readonly AuditService _auditService;
     private readonly InformationServices _infoService;
+    private readonly VersionService _versionService;
+    private readonly ConcurrentDictionary<string, string> _notifiedVersions = new(StringComparer.Ordinal);
 
     private AlertConfig _config;
 
@@ -52,9 +58,11 @@ public class DiscordAlertService : BackgroundService
         ServicesManager servicesManager,
         MetricsHistoryService historyService,
         SystemUpdatesService updatesService,
+        NetworkServices networkServices,
         ModulesService modulesService,
         AuditService auditService,
-        InformationServices infoService)
+        InformationServices infoService,
+        VersionService versionService)
     {
         _cpuServices = cpuServices;
         _memoryServices = memoryServices;
@@ -62,9 +70,11 @@ public class DiscordAlertService : BackgroundService
         _servicesManager = servicesManager;
         _historyService = historyService;
         _updatesService = updatesService;
+        _networkServices = networkServices;
         _modulesService = modulesService;
         _auditService = auditService;
         _infoService = infoService;
+        _versionService = versionService;
 
         var dataDir = Environment.GetEnvironmentVariable("DATA_DIR");
         if (string.IsNullOrWhiteSpace(dataDir))
@@ -171,6 +181,9 @@ public class DiscordAlertService : BackgroundService
                     Memory = Math.Clamp(incoming.Thresholds?.Memory ?? 90, 10, 100),
                     Disk = Math.Clamp(incoming.Thresholds?.Disk ?? 80, 10, 100),
                     Temp = Math.Clamp(incoming.Thresholds?.Temp ?? 75, 30, 120),
+                    DdosRxMbps = Math.Clamp(incoming.Thresholds?.DdosRxMbps ?? 1000, 10, 100000),
+                    DdosSynConnections = Math.Clamp(incoming.Thresholds?.DdosSynConnections ?? 100, 10, 100000),
+                    NotifyDdos = incoming.Thresholds?.NotifyDdos ?? true,
                     NotifyFailedServices = incoming.Thresholds?.NotifyFailedServices ?? true
                 },
                 SensitiveCommands = new SensitiveCommandsConfig
@@ -452,9 +465,12 @@ public class DiscordAlertService : BackgroundService
             try
             {
                 var cfg = GetConfig();
-                if (cfg.Enabled && IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl))
+                if (IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl))
                 {
-                    await CheckAndNotifyAsync(cfg, stoppingToken);
+                    if (cfg.Enabled)
+                        await CheckAndNotifyAsync(cfg, stoppingToken);
+
+                    await CheckAndNotifyUpdatesAsync(cfg, stoppingToken);
                 }
 
                 await CheckAndSendDailyDigestAsync(cfg, stoppingToken);
@@ -477,6 +493,61 @@ public class DiscordAlertService : BackgroundService
                 break;
             }
         }
+    }
+
+    private async Task CheckAndNotifyUpdatesAsync(AlertConfig cfg, CancellationToken ct)
+    {
+        var versions = await _versionService.GetVersionInfoAsync();
+        var available = new List<(string Name, ComponentVersionInfo Version)>();
+
+        if (versions.Api.UpdateAvailable && versions.Api.Latest is { } apiVersion &&
+            (!_notifiedVersions.TryGetValue("api", out var notifiedApi) || notifiedApi != apiVersion))
+        {
+            available.Add(("API", versions.Api));
+        }
+
+        if (versions.Dashboard.UpdateAvailable && versions.Dashboard.Latest is { } dashboardVersion &&
+            (!_notifiedVersions.TryGetValue("dashboard", out var notifiedDashboard) || notifiedDashboard != dashboardVersion))
+        {
+            available.Add(("Dashboard", versions.Dashboard));
+        }
+
+        if (available.Count == 0)
+            return;
+
+        var fields = available.Select(item => (object)new
+        {
+            name = $"Linux-Monitor {item.Name}",
+            value = $"Installée : **{item.Version.Current}**\nNouvelle version : **[{item.Version.Latest}]({item.Version.ReleaseUrl})**",
+            inline = false
+        });
+
+        var payload = new
+        {
+            username = "Linux-Monitor • Mises à jour",
+            embeds = new[]
+            {
+                new
+                {
+                    title = "Mise à jour Linux-Monitor disponible",
+                    description = $"Une nouvelle version est disponible sur **{Environment.MachineName}**.",
+                    color = 0x3B82F6,
+                    fields,
+                    footer = new { text = "Linux-Monitor • Détection automatique des versions" },
+                    timestamp = DateTimeOffset.UtcNow.ToString("O")
+                }
+            }
+        };
+
+        var (ok, message) = await PostToDiscordAsync(cfg.DiscordWebhookUrl, payload, ct);
+        if (!ok)
+        {
+            Console.Error.WriteLine($"Discord update notification failed: {message}");
+            return;
+        }
+
+        foreach (var item in available)
+            _notifiedVersions[item.Name == "API" ? "api" : "dashboard"] = item.Version.Latest!;
     }
 
     private async Task CheckAndSendDailyDigestAsync(AlertConfig cfg, CancellationToken ct)
@@ -507,6 +578,13 @@ public class DiscordAlertService : BackgroundService
         var cpu = await _cpuServices.Get();
         var mem = await _memoryServices.GetAsync();
         var disk = await _diskServices.Get();
+        DdosStatus? ddos = null;
+        if (cfg.Thresholds.NotifyDdos)
+        {
+            ddos = _networkServices.GetDdosStatus(
+                cfg.Thresholds.DdosRxMbps,
+                cfg.Thresholds.DdosSynConnections);
+        }
         var services = cfg.Thresholds.NotifyFailedServices
             ? await _servicesManager.GetServicesSnapshotAsync()
             : null;
@@ -531,6 +609,14 @@ public class DiscordAlertService : BackgroundService
         if (cpu.TempCpu.HasValue && cpu.TempCpu.Value >= cfg.Thresholds.Temp)
         {
             triggered.Add(("temp", "Température CPU élevée", $"{cpu.TempCpu.Value:F1}°C", $"{cfg.Thresholds.Temp:F0}°C", cpu.TempCpu.Value >= 85));
+        }
+
+        if (ddos?.Detected == true)
+        {
+            triggered.Add(("ddos", "Activité DDoS potentielle",
+                $"{ddos.RxMbps:F1} Mbps entrants · {ddos.SynRecvConnections} connexions SYN_RECV",
+                $"{ddos.RxThresholdMbps:F0} Mbps / {ddos.SynThreshold} SYN",
+                true));
         }
 
         if (services != null && services.Failed > 0)
@@ -683,6 +769,9 @@ public class DiscordAlertService : BackgroundService
                 Memory = src.Thresholds.Memory,
                 Disk = src.Thresholds.Disk,
                 Temp = src.Thresholds.Temp,
+                DdosRxMbps = src.Thresholds.DdosRxMbps,
+                DdosSynConnections = src.Thresholds.DdosSynConnections,
+                NotifyDdos = src.Thresholds.NotifyDdos,
                 NotifyFailedServices = src.Thresholds.NotifyFailedServices
             },
             SensitiveCommands = new SensitiveCommandsConfig

@@ -18,6 +18,12 @@ public class NetworkController : ControllerBase
         return Ok(await _networkServices.GetNetworkAsync());
     }
 
+    [HttpGet("ddos")]
+    public IActionResult GetDdosStatus([FromQuery] double rxThresholdMbps = 1000, [FromQuery] int synThreshold = 100)
+    {
+        return Ok(_networkServices.GetDdosStatus(rxThresholdMbps, synThreshold));
+    }
+
     [HttpGet("ports")]
     public async Task<IActionResult> GetListeningPorts()
     {

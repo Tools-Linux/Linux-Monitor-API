@@ -36,6 +36,7 @@ public class DiskFolderEntry
 {
     public string Name { get; set; } = "";
     public string Path { get; set; } = "";
+    public bool IsDirectory { get; set; }
     public long SizeBytes { get; set; }
     public double SizeMB { get; set; }
     public double SizeGB { get; set; }

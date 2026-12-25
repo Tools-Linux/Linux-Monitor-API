@@ -26,3 +26,15 @@ public class PingResult
     public string Timestamp { get; set; } = "";
     public string? Error { get; set; }
 }
+
+public class DdosStatus
+{
+    public bool Detected { get; set; }
+    public string Level { get; set; } = "normal";
+    public double RxMbps { get; set; }
+    public double TxMbps { get; set; }
+    public int SynRecvConnections { get; set; }
+    public double RxThresholdMbps { get; set; }
+    public int SynThreshold { get; set; }
+    public string Summary { get; set; } = "Aucune anomalie réseau significative détectée.";
+}
