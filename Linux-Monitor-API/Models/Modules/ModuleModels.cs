@@ -64,3 +64,26 @@ public class WhitelistIpRequest
 {
     public string Ip { get; set; } = "";
 }
+
+public class UpdateSchedulerConfig
+{
+    public bool Enabled { get; set; } = true;
+    public string Schedule { get; set; } = "daily";
+    public string Time { get; set; } = "03:00";
+    public bool RebootIfRequired { get; set; } = true;
+}
+
+public class UpdateSchedulerDetails
+{
+    public ModuleSummary Summary { get; set; } = new();
+    public UpdateSchedulerConfig Config { get; set; } = new();
+    public string TimerStatus { get; set; } = "unavailable";
+}
+
+public class UpdateSchedulerConfigRequest
+{
+    public bool Enabled { get; set; }
+    public string Schedule { get; set; } = "";
+    public string Time { get; set; } = "";
+    public bool RebootIfRequired { get; set; }
+}

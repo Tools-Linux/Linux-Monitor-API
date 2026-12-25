@@ -231,15 +231,10 @@ public sealed class BackupRestoreService(ILogger<BackupRestoreService> logger)
             await RunLoggedAsync("git", ["clone", $"{RepositoryUrl}.git", SourceDirectory]);
         }
 
-        if (!string.IsNullOrWhiteSpace(latest.Version) && SafeVersion.IsMatch(latest.Version))
-        {
-            await RunLoggedAsync("git", ["-C", SourceDirectory, "checkout", "--force", $"tags/{latest.Version}"]);
-        }
-        else
-        {
-            await RunLoggedAsync("git", ["-C", SourceDirectory, "fetch", "origin", "main"]);
-            await RunLoggedAsync("git", ["-C", SourceDirectory, "checkout", "--force", "--detach", "origin/main"]);
-        }
+        if (string.IsNullOrWhiteSpace(latest.Version) || !SafeVersion.IsMatch(latest.Version))
+            throw new InvalidOperationException("Aucune Release GitHub publiée avec un tag de version valide.");
+
+        await RunLoggedAsync("git", ["-C", SourceDirectory, "checkout", "--force", $"tags/{latest.Version}"]);
 
         AppendLog("[2/3] Installation du minuteur et de l'outil de sauvegarde...");
         await RunLoggedAsync("/bin/bash", [InstallScript, "install"]);
@@ -320,13 +315,10 @@ public sealed class BackupRestoreService(ILogger<BackupRestoreService> logger)
             }
             else
             {
-                using var raw = await _httpClient.GetAsync(
-                    $"https://raw.githubusercontent.com/{Repository}/main/version.txt");
-                if (raw.IsSuccessStatusCode)
-                {
-                    _latestVersion = (await raw.Content.ReadAsStringAsync()).Trim();
-                    _releaseUrl = RepositoryUrl + "/tree/main";
-                }
+                _latestVersion = null;
+                _releaseUrl = RepositoryUrl + "/releases";
+                logger.LogWarning("Unable to find a published Linux-Monitor Backup release: GitHub returned {StatusCode}.",
+                    response.StatusCode);
             }
         }
         catch (HttpRequestException ex)

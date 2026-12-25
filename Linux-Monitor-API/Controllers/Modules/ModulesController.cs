@@ -14,15 +14,18 @@ public class ModulesController : ControllerBase
     private readonly AuditService _audit;
     private readonly AuthService _auth;
     private readonly BackupRestoreService _backupRestore;
+    private readonly UpdateSchedulerModuleService _systemUpdates;
 
     public ModulesController(
         ModulesService modules,
         BackupRestoreService backupRestore,
+        UpdateSchedulerModuleService systemUpdates,
         AuditService audit,
         AuthService auth)
     {
         _modules = modules;
         _backupRestore = backupRestore;
+        _systemUpdates = systemUpdates;
         _audit = audit;
         _auth = auth;
     }
@@ -32,7 +35,63 @@ public class ModulesController : ControllerBase
     {
         var modules = await _modules.GetModulesAsync(force);
         modules.Add(await _backupRestore.GetSummaryAsync(force));
+        modules.Add(await _systemUpdates.GetSummaryAsync(force));
         return Ok(new { modules });
+    }
+
+    [HttpGet("system-updates")]
+    public async Task<IActionResult> GetSystemUpdates([FromQuery] bool force = false)
+    {
+        return Ok(await _systemUpdates.GetDetailsAsync(force));
+    }
+
+    [HttpPost("system-updates/install")]
+    public IActionResult InstallSystemUpdates()
+    {
+        var (ok, message) = _systemUpdates.TriggerInstallOrUpdate(update: false);
+        LogSystemUpdateAction("module_install", message, ok);
+        return ok ? Ok(new { ok = true, message }) : BadRequest(new { ok = false, message });
+    }
+
+    [HttpPost("system-updates/update")]
+    public IActionResult UpdateSystemUpdates()
+    {
+        var (ok, message) = _systemUpdates.TriggerInstallOrUpdate(update: true);
+        LogSystemUpdateAction("module_update", message, ok);
+        return ok ? Ok(new { ok = true, message }) : BadRequest(new { ok = false, message });
+    }
+
+    [HttpPost("system-updates/uninstall")]
+    public IActionResult UninstallSystemUpdates()
+    {
+        var (ok, message) = _systemUpdates.TriggerUninstall();
+        LogSystemUpdateAction("module_uninstall", message, ok);
+        return ok ? Ok(new { ok = true, message }) : BadRequest(new { ok = false, message });
+    }
+
+    [HttpPut("system-updates/config")]
+    public async Task<IActionResult> UpdateSystemUpdatesConfig([FromBody] UpdateSchedulerConfigRequest request)
+    {
+        var (ok, message, config) = await _systemUpdates.UpdateConfigAsync(request);
+        LogSystemUpdateAction("system_update_config", message, ok);
+        return ok
+            ? Ok(new { ok = true, message, config })
+            : BadRequest(new { ok = false, message, config });
+    }
+
+    [HttpPost("system-updates/run")]
+    public IActionResult RunSystemUpdates()
+    {
+        var (ok, message) = _systemUpdates.TriggerUpdate();
+        LogSystemUpdateAction("system_update_run", message, ok);
+        return ok ? Ok(new { ok = true, message }) : BadRequest(new { ok = false, message });
+    }
+
+    private void LogSystemUpdateAction(string action, string message, bool ok)
+    {
+        _audit.Log("modules", ok ? "info" : "warn", action,
+            AuditService.GetActor(HttpContext, _auth), AuditService.GetClientIp(HttpContext),
+            $"Linux-Monitor System Updates : {message}", ok);
     }
 
     [HttpGet("backup-restore")]
