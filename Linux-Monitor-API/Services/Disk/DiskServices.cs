@@ -114,8 +114,7 @@ public class DiskServices
                     writeMBps = primary.Value.WriteMBps;
                 }
             }
-
-            // Try real S.M.A.R.T. health on physical block device, otherwise fall back to honest estimation
+            
             var smartDevice = m.Source.StartsWith("/dev/", StringComparison.Ordinal)
                 ? $"/dev/{baseDev}"
                 : null;
@@ -389,23 +388,48 @@ public class DiskServices
         var models = new Dictionary<string, string>(StringComparer.Ordinal);
         try
         {
-            var json = Run("lsblk", "-J -b -o NAME,MODEL,TYPE");
-            if (string.IsNullOrWhiteSpace(json)) return models;
-
-            var root = JsonSerializer.Deserialize<LsblkRoot>(json);
-            foreach (var dev in root?.Blockdevices ?? [])
+            var json = Run("lsblk", "-J -b -o NAME,MODEL,VENDOR,TYPE");
+            if (string.IsNullOrWhiteSpace(json))
             {
-                if (dev.Type == "disk" && !string.IsNullOrWhiteSpace(dev.Model))
-                {
-                    models[dev.Name] = dev.Model.Trim();
-                }
+                Console.Error.WriteLine("lsblk n'a rien renvoyé (absent ou en erreur).");
+                return models;
             }
+
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("blockdevices", out var devices))
+                foreach (var dev in devices.EnumerateArray())
+                    AddModel(dev, null, models);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Erreur lsblk : {ex.Message}");
+        }
 
         return models;
     }
+    
+    private static void AddModel(JsonElement dev, string? parentModel, Dictionary<string, string> models)
+    {
+        static string? Get(JsonElement e, string prop) =>
+            e.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.String &&
+            !string.IsNullOrWhiteSpace(v.GetString())
+                ? v.GetString()!.Trim()
+                : null;
 
+        var name = Get(dev, "name");
+        var model = Get(dev, "model") ?? parentModel ?? Get(dev, "vendor");
+
+        if (model == null && Get(dev, "type") == "disk")
+            model = $"Disque virtuel ({name})";
+
+        if (name != null && model != null)
+            models[name] = model;
+
+        if (dev.TryGetProperty("children", out var children) && children.ValueKind == JsonValueKind.Array)
+            foreach (var child in children.EnumerateArray())
+                AddModel(child, model, models);
+    }
+    
     private static List<(string Source, string FsType, long SizeBytes, long UsedBytes, long AvailBytes, string Mount)> ReadDfMounts()
     {
         var list = new List<(string, string, long, long, long, string)>();
