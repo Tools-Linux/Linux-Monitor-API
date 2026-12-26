@@ -6,7 +6,14 @@ namespace Linux_Monitor_API.Services.Services;
 
 public class ServicesManager
 {
-    private static readonly Regex SafeUnitName = new(@"^[a-zA-Z0-9][a-zA-Z0-9@._:-]*$", RegexOptions.Compiled);
+    private static readonly Regex SafeUnitName = new(@"\A[a-zA-Z0-9][a-zA-Z0-9@._:-]*\z", RegexOptions.Compiled);
+
+    // Lancer ces services éteint, redémarre ou met en veille la machine. Ces actions sont réservées à
+    // PowerService, qui exige le mot de passe administrateur et une confirmation.
+    private static readonly Regex PowerUnitName = new(
+        @"\Asystemd-(poweroff|reboot|halt|kexec|soft-reboot|exit|suspend|hibernate|hybrid-sleep|suspend-then-hibernate)\.service\z",
+        RegexOptions.Compiled);
+
     private static readonly HashSet<string> AllowedActions = new(StringComparer.OrdinalIgnoreCase)
     {
         "start", "stop", "restart", "reload"
@@ -38,16 +45,22 @@ public class ServicesManager
         if (!AllowedActions.Contains(action))
             return (false, "Action non autorisée (start, stop, restart, reload).");
 
+        // Toujours un .service : sinon systemctl accepterait aussi reboot.target ou poweroff.target
+        var unit = name.EndsWith(".service", StringComparison.Ordinal) ? name : $"{name}.service";
+
         var systemdAvailable = await TryGetSystemdServicesAsync() != null;
         if (!systemdAvailable)
             return (false, "Contrôle systemd indisponible dans cet environnement (conteneur sans PID 1 systemd).");
 
         try
         {
+            if (await ChangesPowerStateAsync(unit))
+                return (false, "Ce service éteint, redémarre ou met en veille la machine : utilisez les actions d'alimentation du panel.");
+
             using var process = Process.Start(new ProcessStartInfo
             {
                 FileName = "systemctl",
-                ArgumentList = { action.ToLowerInvariant(), name },
+                ArgumentList = { action.ToLowerInvariant(), unit },
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false
@@ -67,6 +80,32 @@ public class ServicesManager
         {
             return (false, ex.Message);
         }
+    }
+
+    /// <summary>
+    /// SuccessAction est ce que systemd fait quand le service se termine (none, reboot, poweroff-force…).
+    /// La lire couvre aussi les services dont le nom n'a rien d'évident, comme system-update-cleanup.
+    /// </summary>
+    private static async Task<bool> ChangesPowerStateAsync(string unit)
+    {
+        if (PowerUnitName.IsMatch(unit))
+            return true;
+
+        using var process = Process.Start(new ProcessStartInfo
+        {
+            FileName = "systemctl",
+            ArgumentList = { "show", "--property=SuccessAction", "--value", unit },
+            RedirectStandardOutput = true,
+            UseShellExecute = false
+        }) ?? throw new InvalidOperationException("Impossible de lancer systemctl.");
+
+        var successAction = (await process.StandardOutput.ReadToEndAsync()).Trim();
+        await process.WaitForExitAsync();
+        if (process.ExitCode != 0)
+            throw new InvalidOperationException($"Impossible de vérifier le service {unit}.");
+
+        // Vide si systemd est trop ancien pour connaître SuccessAction
+        return successAction is not ("" or "none");
     }
 
     private static ServicesSnapshot BuildSnapshot(string source, bool canControl, List<ServiceItem> items)

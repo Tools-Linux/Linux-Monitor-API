@@ -1,13 +1,17 @@
 using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Linux_Monitor_API.Services.Audit;
 using Linux_Monitor_API.Services.Database;
 
 namespace Linux_Monitor_API.Services.Auth;
 
 public class AuthStoredConfig
 {
+    /// <summary>Toujours vrai avec un mot de passe. Encore écrit pour les anciennes versions, qui lisent ce champ.</summary>
     public bool Enabled { get; set; }
     public string Username { get; set; } = "admin";
     public string PasswordHash { get; set; } = "";
@@ -61,6 +65,7 @@ public class AuthService
     private readonly SqliteDb _db;
     private readonly object _lock = new();
     private readonly string _configPath;
+    private readonly string? _configError;
     private AuthStoredConfig _config;
     private readonly ConcurrentDictionary<string, (int Count, DateTimeOffset LockedUntil)> _attempts = new();
     private readonly ConcurrentDictionary<string, long> _lastSeenTouch = new(StringComparer.Ordinal);
@@ -77,12 +82,16 @@ public class AuthService
         TrySetRestrictiveDirPermissions(dataDir);
 
         _configPath = Path.Combine(dataDir, "auth.json");
-        _config = LoadConfig();
+        (_config, _configError) = LoadConfig();
     }
 
+    /// <summary>
+    /// Vrai dès qu'un mot de passe existe, ou si auth.json est inutilisable : il faut alors être connecté.
+    /// Faux seulement avant la création du premier mot de passe.
+    /// </summary>
     public bool IsEnabled
     {
-        get { lock (_lock) return _config.Enabled; }
+        get { lock (_lock) return _configError != null || !string.IsNullOrEmpty(_config.PasswordHash); }
     }
 
     public string Username
@@ -97,7 +106,7 @@ public class AuthService
 
     public (bool Locked, int RemainingSeconds) CheckRateLimit(string clientIp)
     {
-        if (_attempts.TryGetValue(clientIp, out var entry) && entry.LockedUntil > DateTimeOffset.UtcNow)
+        if (_attempts.TryGetValue(RateLimitKey(clientIp), out var entry) && entry.LockedUntil > DateTimeOffset.UtcNow)
         {
             var secs = (int)Math.Ceiling((entry.LockedUntil - DateTimeOffset.UtcNow).TotalSeconds);
             return (true, Math.Max(1, secs));
@@ -110,9 +119,16 @@ public class AuthService
         string? clientIp = null,
         string? userAgent = null)
     {
+        if (!req.Enabled)
+            return (false, "La page de connexion est obligatoire : elle ne peut pas être désactivée.", null);
+
         var username = string.IsNullOrWhiteSpace(req.Username) ? Username : req.Username.Trim();
         if (username.Length < 2 || username.Length > 64)
             return (false, "Le nom d'utilisateur doit contenir entre 2 et 64 caractères.", null);
+
+        // « | » sépare les champs du jeton de session : avec lui, plus aucune connexion ne marcherait
+        if (username.Contains('|'))
+            return (false, "Le nom d'utilisateur ne peut pas contenir le caractère « | ».", null);
 
         var hasNewPassword = !string.IsNullOrEmpty(req.Password);
         if (hasNewPassword && req.Password!.Length < 8)
@@ -120,30 +136,39 @@ public class AuthService
 
         lock (_lock)
         {
-            if (req.Enabled && !hasNewPassword && string.IsNullOrEmpty(_config.PasswordHash))
+            if (_configError != null)
+                return (false, _configError, null);
+
+            if (!hasNewPassword && string.IsNullOrEmpty(_config.PasswordHash))
                 return (false, "Veuillez définir un mot de passe (8 caractères minimum) pour activer la page de connexion.", null);
 
-            _config.Enabled = req.Enabled;
-            _config.Username = username;
+            // On travaille sur une copie : si l'enregistrement échoue, la configuration en cours reste valable
+            var next = new AuthStoredConfig
+            {
+                Enabled = true,
+                Username = username,
+                PasswordHash = _config.PasswordHash,
+                PasswordSalt = _config.PasswordSalt,
+                SessionSecret = _config.SessionSecret
+            };
 
             if (hasNewPassword)
             {
                 var saltBytes = RandomNumberGenerator.GetBytes(16);
-                _config.PasswordSalt = Convert.ToBase64String(saltBytes);
-                _config.PasswordHash = HashPassword(req.Password!, saltBytes);
-                _config.SessionSecret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
-                RevokeAllSessionsInDb();
-            }
-            else if (string.IsNullOrEmpty(_config.SessionSecret))
-            {
-                _config.SessionSecret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+                next.PasswordSalt = Convert.ToBase64String(saltBytes);
+                next.PasswordHash = HashPassword(req.Password!, saltBytes);
+                next.SessionSecret = NewSessionSecret();
             }
 
-            SaveConfig(_config);
-            var token = _config.Enabled
-                ? IssueSessionTokenLocked(_config.Username, clientIp ?? "panel", userAgent ?? "Navigateur")
-                : null;
-            return (true, _config.Enabled ? "Page de connexion activée." : "Page de connexion désactivée.", token);
+            if (!TrySaveConfig(next))
+                return (false, "Impossible d'enregistrer auth.json : rien n'a été modifié. Vérifiez l'espace disque et les droits du dossier data.", null);
+
+            _config = next;
+            if (hasNewPassword)
+                RevokeAllSessionsInDb();
+
+            var token = IssueSessionTokenLocked(username, clientIp ?? "panel", userAgent ?? "Navigateur");
+            return (true, "Page de connexion activée.", token);
         }
     }
 
@@ -153,16 +178,18 @@ public class AuthService
         string clientIp,
         string? userAgent = null)
     {
-        var (locked, remaining) = CheckRateLimit(clientIp);
-        if (locked)
-        {
-            return (false, true, $"Trop de tentatives échouées. Réessayez dans {remaining}s.", null);
-        }
-
         lock (_lock)
         {
-            if (!_config.Enabled)
-                return (true, false, "Authentification désactivée.", null);
+            // Vérifié sous le verrou : sinon une rafale de requêtes simultanées passerait avant le blocage
+            var (locked, remaining) = CheckRateLimit(clientIp);
+            if (locked)
+                return (false, true, $"Trop de tentatives échouées. Réessayez dans {remaining}s.", null);
+
+            if (_configError != null)
+                return (false, false, _configError, null);
+
+            if (string.IsNullOrEmpty(_config.PasswordHash))
+                return (false, false, "Aucun mot de passe n'est encore défini : terminez d'abord l'installation.", null);
 
             var validUser = string.Equals(username.Trim(), _config.Username, StringComparison.Ordinal);
             var validPass = VerifyPasswordLocked(password);
@@ -173,7 +200,7 @@ public class AuthService
                 return (false, false, "Identifiant ou mot de passe incorrect.", null);
             }
 
-            _attempts.TryRemove(clientIp, out _);
+            _attempts.TryRemove(RateLimitKey(clientIp), out _);
             var token = IssueSessionTokenLocked(_config.Username, clientIp, userAgent ?? "");
             return (true, false, "Connexion réussie.", token);
         }
@@ -182,12 +209,12 @@ public class AuthService
     /// <summary>Vérifie uniquement le mot de passe admin (pour les actions critiques comme Reboot/Shutdown).</summary>
     public (bool Ok, bool RateLimited, string Message) VerifyAdminPassword(string password, string clientIp)
     {
-        var (locked, remaining) = CheckRateLimit(clientIp);
-        if (locked)
-            return (false, true, $"Trop de tentatives échouées. Réessayez dans {remaining}s.");
-
         lock (_lock)
         {
+            var (locked, remaining) = CheckRateLimit(clientIp);
+            if (locked)
+                return (false, true, $"Trop de tentatives échouées. Réessayez dans {remaining}s.");
+
             if (!_config.Enabled || string.IsNullOrEmpty(_config.PasswordHash))
                 return (false, false, "Activez d'abord la page de connexion pour effectuer cette action.");
 
@@ -197,7 +224,7 @@ public class AuthService
                 return (false, false, "Mot de passe administrateur incorrect.");
             }
 
-            _attempts.TryRemove(clientIp, out _);
+            _attempts.TryRemove(RateLimitKey(clientIp), out _);
             return (true, false, "Mot de passe vérifié.");
         }
     }
@@ -214,10 +241,16 @@ public class AuthService
         return CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes);
     }
 
-    private void RecordFailedAttempt(string clientIp)
+    /// <summary>Un client IPv6 dispose d'un /64 entier : on bloque ce préfixe, pas une seule adresse.</summary>
+    private static string RateLimitKey(string clientIp) =>
+        IPAddress.TryParse(clientIp, out var ip) && ip.AddressFamily == AddressFamily.InterNetworkV6
+            ? Convert.ToHexString(ip.GetAddressBytes(), 0, 8)
+            : clientIp;
+
+    public void RecordFailedAttempt(string clientIp)
     {
         _attempts.AddOrUpdate(
-            clientIp,
+            RateLimitKey(clientIp),
             _ => (1, DateTimeOffset.MinValue),
             (_, prev) =>
             {
@@ -230,7 +263,7 @@ public class AuthService
 
     public bool ValidateRequest(HttpContext context)
     {
-        if (!IsEnabled) return true;
+        if (!IsEnabled) return false;
 
         var token = ExtractTokenFromContext(context);
         if (string.IsNullOrWhiteSpace(token)) return false;
@@ -241,7 +274,7 @@ public class AuthService
         if (!string.IsNullOrEmpty(sid))
         {
             if (IsSessionRevoked(sid)) return false;
-            TouchSessionLastSeen(sid, GetClientIpFromContext(context));
+            TouchSessionLastSeen(sid, AuditService.GetClientIp(context));
         }
 
         return true;
@@ -320,24 +353,26 @@ ORDER BY last_seen DESC;";
     /// <summary>
     /// Révoque instantanément toutes les sessions en régénérant le secret cryptographique HMAC.
     /// Si keepCurrent == true, ré-émet une nouvelle session fraîche pour l'appareil courant.
+    /// Saved == false : le nouveau secret n'a pas pu être écrit et serait perdu au redémarrage.
     /// </summary>
-    public (int RevokedCount, string? NewToken) RevokeAllSessions(bool keepCurrent, HttpContext context)
+    public (bool Saved, int RevokedCount, string? NewToken) RevokeAllSessions(bool keepCurrent, HttpContext context)
     {
+        bool saved;
         int count;
         string? newToken = null;
 
         lock (_lock)
         {
             // Rotation immédiate du secret de session -> invalide TOUS les tokens existants (même legacy)
-            _config.SessionSecret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
-            SaveConfig(_config);
+            _config.SessionSecret = NewSessionSecret();
+            saved = TrySaveConfig(_config);
 
             count = RevokeAllSessionsInDb();
             _lastSeenTouch.Clear();
 
             if (keepCurrent && _config.Enabled)
             {
-                var ip = GetClientIpFromContext(context);
+                var ip = AuditService.GetClientIp(context);
                 var ua = context.Request.Headers.UserAgent.ToString();
                 newToken = IssueSessionTokenLocked(_config.Username, ip, ua);
                 SetSessionCookie(context, newToken);
@@ -348,7 +383,7 @@ ORDER BY last_seen DESC;";
             }
         }
 
-        return (count, newToken);
+        return (saved, count, newToken);
     }
 
     public void LogoutSession(HttpContext context)
@@ -428,19 +463,23 @@ ORDER BY last_seen DESC;";
         }
     }
 
-    public void SetSessionCookie(HttpContext context, string token)
+    public void SetSessionCookie(HttpContext context, string token) =>
+        context.Response.Cookies.Append(SessionCookieName, token, PrivateCookieOptions(context, TimeSpan.FromDays(7)));
+
+    /// <summary>Options communes aux cookies du panel (session et code d'installation).</summary>
+    public static CookieOptions PrivateCookieOptions(HttpContext context, TimeSpan maxAge)
     {
         var isHttps = context.Request.IsHttps ||
                       string.Equals(context.Request.Headers["X-Forwarded-Proto"], "https", StringComparison.OrdinalIgnoreCase);
 
-        context.Response.Cookies.Append(SessionCookieName, token, new CookieOptions
+        return new CookieOptions
         {
             HttpOnly = true,
             Secure = isHttps,
             SameSite = SameSiteMode.Lax,
             Path = "/",
-            MaxAge = TimeSpan.FromDays(7)
-        });
+            MaxAge = maxAge
+        };
     }
 
     public void ClearSessionCookie(HttpContext context)
@@ -578,14 +617,7 @@ VALUES ($sid, $user, $ip, $ua, $dev, $now, $now, $exp, 0);";
         return $"{browser} · {os}";
     }
 
-    private static string GetClientIpFromContext(HttpContext context)
-    {
-        var forwarded = context.Request.Headers["CF-Connecting-IP"].FirstOrDefault()
-                        ?? context.Request.Headers["X-Forwarded-For"].FirstOrDefault()?.Split(',')[0].Trim();
-        return !string.IsNullOrWhiteSpace(forwarded)
-            ? forwarded
-            : context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
-    }
+    private static string NewSessionSecret() => Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
 
     private static string HashPassword(string password, byte[] salt)
     {
@@ -608,43 +640,79 @@ VALUES ($sid, $user, $ip, $ua, $dev, $now, $now, $exp, 0);";
         return Convert.FromBase64String(padded);
     }
 
-    private AuthStoredConfig LoadConfig()
+    /// <summary>
+    /// Fichier absent : aucun mot de passe n'a été créé. Fichier présent mais inutilisable : l'accès est
+    /// bloqué, car l'ignorer reviendrait à retirer le mot de passe.
+    /// </summary>
+    private (AuthStoredConfig Config, string? Error) LoadConfig()
     {
+        var noPassword = new AuthStoredConfig { SessionSecret = NewSessionSecret() };
+
         try
         {
-            if (File.Exists(_configPath))
-            {
-                TrySetRestrictiveFilePermissions(_configPath);
-                var parsed = JsonSerializer.Deserialize<AuthStoredConfig>(File.ReadAllText(_configPath), JsonOptions);
-                if (parsed != null)
-                {
-                    if (string.IsNullOrEmpty(parsed.SessionSecret))
-                        parsed.SessionSecret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
-                    return parsed;
-                }
-            }
-        }
-        catch { }
-
-        return new AuthStoredConfig
-        {
-            Enabled = false,
-            Username = "admin",
-            SessionSecret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))
-        };
-    }
-
-    private void SaveConfig(AuthStoredConfig config)
-    {
-        try
-        {
-            File.WriteAllText(_configPath, JsonSerializer.Serialize(config, JsonOptions));
             TrySetRestrictiveFilePermissions(_configPath);
+            var stored = JsonSerializer.Deserialize<AuthStoredConfig>(File.ReadAllText(_configPath), JsonOptions)
+                         ?? throw new JsonException("fichier vide");
+
+            if (string.IsNullOrEmpty(stored.PasswordHash))
+                return (noPassword, null);
+
+            // Un mot de passe enregistré est toujours exigé, même si la connexion avait été désactivée
+            stored.Enabled = true;
+            if (string.IsNullOrEmpty(stored.SessionSecret))
+                stored.SessionSecret = NewSessionSecret();
+
+            // Une valeur abîmée doit être détectée ici, pas à la première connexion
+            Convert.FromBase64String(stored.PasswordHash);
+            Convert.FromBase64String(stored.SessionSecret);
+            if (Convert.FromBase64String(stored.PasswordSalt).Length == 0)
+                throw new FormatException("sel du mot de passe manquant");
+
+            return (stored, null);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return (noPassword, null);
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"Failed to save auth config: {ex.Message}");
+            Console.Error.WriteLine($"{_configPath} est inutilisable, accès bloqué par sécurité : {ex.Message}");
+            return (noPassword, "Le fichier auth.json est illisible : l'accès est bloqué par sécurité. Sur le serveur, restaurez-le ou supprimez-le, puis redémarrez linux-monitor.");
         }
+    }
+
+    private bool TrySaveConfig(AuthStoredConfig config)
+    {
+        try
+        {
+            WritePrivateFile(_configPath, JsonSerializer.Serialize(config, JsonOptions));
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"Failed to save auth config: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Écrit d'abord un fichier temporaire (chmod 600), puis remplace l'ancien d'un seul coup :
+    /// une coupure pendant l'écriture ne peut pas laisser un fichier à moitié écrit.
+    /// </summary>
+    public static void WritePrivateFile(string path, string content)
+    {
+        var options = new FileStreamOptions { Mode = FileMode.Create, Access = FileAccess.Write };
+        if (!OperatingSystem.IsWindows())
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+
+        var tempPath = path + ".tmp";
+        using (var stream = new FileStream(tempPath, options))
+        {
+            stream.Write(Encoding.UTF8.GetBytes(content));
+            stream.Flush(flushToDisk: true);
+        }
+
+        File.Move(tempPath, path, overwrite: true);
     }
 
     public static void TrySetRestrictiveFilePermissions(string path)

@@ -10,10 +10,7 @@ namespace Linux_Monitor_API.Services.Disk;
 public class DiskServices
 {
     private static readonly Regex SafeBlockDevice = new(@"^/dev/[a-zA-Z0-9_-]+$", RegexOptions.Compiled);
-    private static readonly HashSet<string> VirtualDirs = new(StringComparer.Ordinal)
-    {
-        "/proc", "/sys", "/dev", "/run"
-    };
+    private static readonly HashSet<string> VirtualDirs = new(StringComparer.Ordinal) { "/proc", "/sys", "/dev", "/run" };
 
     private static readonly HashSet<string> IgnoredFsTypes = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -25,17 +22,10 @@ public class DiskServices
     private readonly object _ioLock = new();
     private Dictionary<string, (ulong ReadSectors, ulong WriteSectors)> _prevDiskStats = new();
     private DateTimeOffset _prevDiskStatsTime = DateTimeOffset.MinValue;
-
-    // Cache S.M.A.R.T. checks for 5 minutes so we don't spawn smartctl every 1.5s
+    
     private readonly ConcurrentDictionary<string, (DateTimeOffset CheckedAt, SmartHealthResult Result)> _smartCache = new();
 
-    private sealed record SmartHealthResult(
-        bool Reliable,
-        int? HealthPercent,
-        double? TempC,
-        string? Status,
-        string Source,
-        string? Note);
+    private sealed record SmartHealthResult(bool Reliable, int? HealthPercent, double? TempC, string? Status, string Source, string? Note);
 
     public Task<DiskSnapshot> Get()
     {
@@ -66,10 +56,7 @@ public class DiskServices
             if (m.SizeBytes <= 0)
                 continue;
 
-            if (m.Mount.StartsWith("/etc/", StringComparison.Ordinal) ||
-                m.Mount.StartsWith("/proc", StringComparison.Ordinal) ||
-                m.Mount.StartsWith("/sys", StringComparison.Ordinal) ||
-                m.Mount.StartsWith("/dev", StringComparison.Ordinal))
+            if (m.Mount.StartsWith("/etc/", StringComparison.Ordinal) || m.Mount.StartsWith("/proc", StringComparison.Ordinal) || m.Mount.StartsWith("/sys", StringComparison.Ordinal) || m.Mount.StartsWith("/dev", StringComparison.Ordinal)) 
                 continue;
 
             var dedupeKey = m.Source == "overlay" ? $"overlay:{m.Mount}" : m.Source;
@@ -177,6 +164,7 @@ public class DiskServices
             });
         }
 
+        snapshot.PhysicalDisks = ReadPhysicalDisks(ioRates);
         snapshot.TotalGb = Math.Round(snapshot.Disks.Sum(x => x.SizeGB), 2);
         snapshot.UsedGb = Math.Round(snapshot.Disks.Sum(x => x.UsedGB), 2);
         snapshot.FreeGb = Math.Round(snapshot.Disks.Sum(x => x.FreeGB), 2);
@@ -242,8 +230,7 @@ public class DiskServices
                 {
                     tempC = Math.Round(tVal, 1);
                 }
-
-                // 1. NVMe percentage_used (0 = brand new, 100 = end of life)
+                
                 if (root.TryGetProperty("nvme_smart_health_information_log", out var nvmeLog) &&
                     nvmeLog.TryGetProperty("percentage_used", out var pctUsed) &&
                     pctUsed.TryGetInt32(out var usedLife))
@@ -253,8 +240,7 @@ public class DiskServices
                     var st = healthPct < 50 ? "critical" : healthPct < 80 ? "warn" : "ok";
                     return new SmartHealthResult(true, healthPct, tempC, st, "smartctl", null);
                 }
-
-                // 2. SATA / ATA wear attributes
+                
                 if (root.TryGetProperty("ata_smart_attributes", out var ataObj) &&
                     ataObj.TryGetProperty("table", out var table) &&
                     table.ValueKind == JsonValueKind.Array)
@@ -318,6 +304,50 @@ public class DiskServices
             Status: null,
             Source: "estimation",
             Note: "Données S.M.A.R.T. indisponibles (smartctl absent, disque virtuel ou permissions insuffisantes) — valeur estimée, non fiable à 100 %.");
+    }
+    
+    private List<PhysicalDiskInfo> ReadPhysicalDisks(Dictionary<string, (double ReadMBps, double WriteMBps)> ioRates)
+    {
+        var disks = new List<PhysicalDiskInfo>();
+        try
+        {
+            var json = Run("lsblk", "-J -b -d -o NAME,MODEL,SIZE,TYPE");
+            if (string.IsNullOrWhiteSpace(json)) return disks;
+
+            using var doc = JsonDocument.Parse(json);
+            foreach (var dev in doc.RootElement.GetProperty("blockdevices").EnumerateArray())
+            {
+                var name = dev.GetProperty("name").GetString() ?? "";
+                if (dev.GetProperty("type").GetString() != "disk") continue;
+                
+                if (Regex.IsMatch(name, @"^(zd|zram|nbd|rbd)\d")) continue;
+
+                if (!long.TryParse(dev.GetProperty("size").ToString(), out var size) || size <= 0)
+                    continue;
+
+                var model = dev.GetProperty("model").GetString()?.Trim();
+                var smart = GetDiskHealth($"/dev/{name}", 0);
+                ioRates.TryGetValue(name, out var io);
+
+                disks.Add(new PhysicalDiskInfo
+                {
+                    Device = $"/dev/{name}",
+                    Model = string.IsNullOrEmpty(model) ? "Modèle inconnu" : model,
+                    SizeGB = Math.Round(size / 1024d / 1024d / 1024d, 2),
+                    TempC = smart.TempC,
+                    ReadMBps = Math.Round(io.ReadMBps, 2),
+                    WriteMBps = Math.Round(io.WriteMBps, 2),
+                    Health = smart.Reliable ? smart.Status ?? "unknown" : "unknown",
+                    HealthPercent = smart.Reliable ? smart.HealthPercent : null
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Erreur disques physiques : {ex.Message}");
+        }
+
+        return disks;
     }
 
     private static int EstimateHealthFromUsage(double usagePct)
