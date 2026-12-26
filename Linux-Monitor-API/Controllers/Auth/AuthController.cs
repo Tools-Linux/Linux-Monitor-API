@@ -21,7 +21,7 @@ public class AuthController : ControllerBase
     public IActionResult Status()
     {
         var enabled = _auth.IsEnabled;
-        var authenticated = !enabled || _auth.ValidateRequest(HttpContext);
+        var authenticated = _auth.ValidateRequest(HttpContext);
 
         return Ok(new
         {
@@ -96,13 +96,10 @@ public class AuthController : ControllerBase
             return BadRequest(new { ok = false, message });
         }
 
-        if (!string.IsNullOrEmpty(token))
-            _auth.SetSessionCookie(HttpContext, token);
-        else
-            _auth.ClearSessionCookie(HttpContext);
+        _auth.SetSessionCookie(HttpContext, token!);
 
-        _audit.Log("auth", req.Enabled ? "info" : "warn", "auth_config_update", _auth.Username, clientIp,
-            $"Page de connexion {(req.Enabled ? "activée" : "désactivée")} (utilisateur : {_auth.Username}{(!string.IsNullOrEmpty(req.Password) ? ", mot de passe modifié & sessions révoquées" : "")}).",
+        _audit.Log("auth", "info", "auth_config_update", _auth.Username, clientIp,
+            $"Identifiants du panel enregistrés (utilisateur : {_auth.Username}{(!string.IsNullOrEmpty(req.Password) ? ", mot de passe modifié & sessions révoquées" : "")}).",
             success: true);
 
         return Ok(new
@@ -151,13 +148,22 @@ public class AuthController : ControllerBase
         var clientIp = AuditService.GetClientIp(HttpContext);
         var actor = AuditService.GetActor(HttpContext, _auth);
 
-        var (revokedCount, newToken) = _auth.RevokeAllSessions(keepCurrent, HttpContext);
+        var (saved, revokedCount, newToken) = _auth.RevokeAllSessions(keepCurrent, HttpContext);
 
         _audit.Log("auth", "critical", "sessions_revoked_all", actor, clientIp,
             keepCurrent
                 ? $"Secret de session régénéré : toutes les autres sessions ont été déconnectées ({revokedCount} révoquée(s))."
                 : $"Secret de session régénéré : TOUTES les sessions ont été déconnectées instantanément ({revokedCount} révoquée(s)).",
-            success: true);
+            success: saved);
+
+        if (!saved)
+        {
+            return StatusCode(StatusCodes.Status500InternalServerError, new
+            {
+                ok = false,
+                message = "Sessions déconnectées, mais auth.json n'a pas pu être enregistré : elles pourraient redevenir valides au redémarrage. Vérifiez l'espace disque."
+            });
+        }
 
         return Ok(new
         {

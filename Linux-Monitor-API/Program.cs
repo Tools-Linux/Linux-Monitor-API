@@ -108,6 +108,7 @@ builder.Services.AddSingleton<DiscordAlertService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<DiscordAlertService>());
 
 builder.Services.AddSingleton<SetupService>();
+builder.Services.AddSingleton<SetupCodeService>();
 builder.Services.AddSingleton<PowerService>();
 builder.Services.AddHostedService<SensitiveCommandMonitorService>();
 
@@ -115,6 +116,18 @@ builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
 var app = builder.Build();
+
+// Créé avant l'ouverture du port : install.sh peut afficher le code dès que l'API répond
+var setupCode = app.Services.GetRequiredService<SetupCodeService>();
+if (app.Services.GetRequiredService<AuthService>().IsEnabled)
+{
+    setupCode.Discard();
+}
+else
+{
+    setupCode.GetOrCreate();
+    Console.WriteLine($"Aucun mot de passe défini : le panel reste bloqué. Code d'installation : {setupCode.ShowCommand}");
+}
 
 var enableSwagger = app.Environment.IsDevelopment() ||
                     string.Equals(Environment.GetEnvironmentVariable("ENABLE_SWAGGER"), "true", StringComparison.OrdinalIgnoreCase);
@@ -124,10 +137,26 @@ if (enableSwagger)
     app.UseSwaggerUI();
 }
 
-app.UseForwardedHeaders(new ForwardedHeadersOptions
+// Seul un proxy de confiance peut annoncer l'IP du client (X-Forwarded-For). Un proxy installé sur ce
+// serveur l'est par défaut ; les autres se déclarent dans TRUSTED_PROXIES.
+var forwardedHeaders = new ForwardedHeadersOptions
 {
     ForwardedHeaders = ForwardedHeaders.XForwardedProto | ForwardedHeaders.XForwardedFor
-});
+};
+var trustedProxies = (Environment.GetEnvironmentVariable("TRUSTED_PROXIES") ?? "")
+    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+foreach (var entry in trustedProxies)
+{
+    if (System.Net.IPAddress.TryParse(entry, out var proxyIp))
+        forwardedHeaders.KnownProxies.Add(proxyIp);
+    else if (IPNetwork.TryParse(entry, out var proxyNetwork))
+        forwardedHeaders.KnownNetworks.Add(proxyNetwork);
+    else
+        Console.Error.WriteLine($"TRUSTED_PROXIES : entrée ignorée, IP ou réseau CIDR attendu : {entry}");
+}
+if (trustedProxies.Length > 0)
+    forwardedHeaders.ForwardLimit = null; // plusieurs proxys à la suite : chacun doit être de confiance
+app.UseForwardedHeaders(forwardedHeaders);
 
 // Security response headers
 app.Use(async (context, next) =>
@@ -173,11 +202,22 @@ app.Use(async (context, next) =>
     await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Linux-Monitor est en maintenance. Réessayez dans quelques instants.\"}");
 });
 
-// Session authentication middleware for /api/* and /ws/* when login page is enabled
+// Contrôle d'accès. Sans mot de passe, seul l'assistant est accessible, et uniquement avec le code
+// d'installation. Ensuite, /api/* et /ws/* exigent une session valide.
 app.Use(async (context, next) =>
 {
     var path = context.Request.Path;
     var isProtectedRoute = path.StartsWithSegments("/api") || path.StartsWithSegments("/ws");
+    var auth = context.RequestServices.GetRequiredService<AuthService>();
+    var hasPassword = auth.IsEnabled;
+    var setupUnlocked = !hasPassword && setupCode.IsUnlocked(context);
+
+    if (!isProtectedRoute && !hasPassword && !setupUnlocked)
+    {
+        var setup = context.RequestServices.GetRequiredService<SetupService>();
+        await SetupGatePage.WriteAsync(context, setupCode, createAccount: setup.IsCompleted);
+        return;
+    }
 
     if (isProtectedRoute)
     {
@@ -188,25 +228,32 @@ app.Use(async (context, next) =>
             path.Equals("/api/auth/status", StringComparison.OrdinalIgnoreCase) ||
             path.Equals("/api/auth/login", StringComparison.OrdinalIgnoreCase) ||
             path.Equals("/api/auth/logout", StringComparison.OrdinalIgnoreCase) ||
-            path.Equals("/api/setup/status", StringComparison.OrdinalIgnoreCase);
+            path.Equals("/api/setup/status", StringComparison.OrdinalIgnoreCase) ||
+            path.Equals("/api/setup/unlock", StringComparison.OrdinalIgnoreCase);
 
         if (!isPublic)
         {
-            var auth = context.RequestServices.GetRequiredService<AuthService>();
-            var setup = context.RequestServices.GetRequiredService<SetupService>();
             var isSetupActionRoute =
                 path.Equals("/api/setup/complete", StringComparison.OrdinalIgnoreCase) ||
                 path.Equals("/api/setup/skip", StringComparison.OrdinalIgnoreCase) ||
                 path.Equals("/api/setup/test-webhook", StringComparison.OrdinalIgnoreCase);
 
-            // Une fois l'instance configurée, /api/setup/* n'existe plus (404)
-            if (isSetupActionRoute && (setup.IsCompleted || auth.IsEnabled))
+            // Une fois le mot de passe créé, /api/setup/* n'existe plus (404)
+            if (hasPassword && isSetupActionRoute)
             {
                 context.Response.StatusCode = StatusCodes.Status404NotFound;
                 return;
             }
 
-            if (!isSetupActionRoute && auth.IsEnabled && !auth.ValidateRequest(context))
+            if (!hasPassword && !(isSetupActionRoute && setupUnlocked))
+            {
+                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                context.Response.ContentType = "application/json";
+                await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Aucun mot de passe n'est encore défini. Ouvrez le panel dans un navigateur et saisissez le code d'installation.\"}");
+                return;
+            }
+
+            if (hasPassword && !auth.ValidateRequest(context))
             {
                 context.Response.StatusCode = StatusCodes.Status401Unauthorized;
                 context.Response.ContentType = "application/json";

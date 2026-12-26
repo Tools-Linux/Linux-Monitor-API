@@ -39,17 +39,26 @@ public class SetupCompleteRequest
     public bool InstallSshMonitor { get; set; }
 }
 
+public class SetupUnlockForm
+{
+    public string? Code { get; set; }
+    public string? Username { get; set; }
+    public string? Password { get; set; }
+    public string? PasswordConfirm { get; set; }
+}
+
 /// <summary>
 /// Assistant de première configuration STRICTEMENT à usage unique :
-/// dès que le serveur est configuré (setup.completed == true ou auth activée),
-/// tous les endpoints d'écriture retournent 404 Not Found afin qu'aucune
-/// configuration ne puisse jamais être écrasée.
+/// dès qu'un mot de passe existe, tous les endpoints d'écriture retournent
+/// 404 Not Found afin qu'aucune configuration ne puisse jamais être écrasée.
+/// Avant cela, ils exigent le code d'installation (SetupCodeService).
 /// </summary>
 [ApiController]
 [Route("api/setup")]
 public class SetupController : ControllerBase
 {
     private readonly SetupService _setup;
+    private readonly SetupCodeService _setupCode;
     private readonly AuthService _auth;
     private readonly DiscordAlertService _alerts;
     private readonly ModulesService _modules;
@@ -59,6 +68,7 @@ public class SetupController : ControllerBase
 
     public SetupController(
         SetupService setup,
+        SetupCodeService setupCode,
         AuthService auth,
         DiscordAlertService alerts,
         ModulesService modules,
@@ -67,6 +77,7 @@ public class SetupController : ControllerBase
         VersionService version)
     {
         _setup = setup;
+        _setupCode = setupCode;
         _auth = auth;
         _alerts = alerts;
         _modules = modules;
@@ -85,6 +96,10 @@ public class SetupController : ControllerBase
         {
             return Ok(new { completed = true });
         }
+
+        // Rien sur le serveur tant que le code d'installation n'a pas été saisi
+        if (!_setupCode.IsUnlocked(HttpContext))
+            return Ok(new { completed = false });
 
         var sshInstalled = System.IO.File.Exists("/opt/ssh-monitor/SSHMonitor") ||
                            System.IO.File.Exists("/opt/ssh-monitor/config.json");
@@ -111,6 +126,63 @@ public class SetupController : ControllerBase
             sshMonitorInstalled = sshInstalled
         });
     }
+
+    /// <summary>
+    /// Formulaire de SetupGatePage. Nouvelle installation : ouvre l'assistant.
+    /// Panel déjà configuré mais sans mot de passe : crée directement le compte.
+    /// </summary>
+    [HttpPost("unlock")]
+    public async Task<IActionResult> Unlock([FromForm] SetupUnlockForm form)
+    {
+        if (_auth.IsEnabled)
+            return NotFound();
+
+        var ip = AuditService.GetClientIp(HttpContext);
+        var (locked, remaining) = _auth.CheckRateLimit(ip);
+        if (locked)
+            return await GatePage(StatusCodes.Status429TooManyRequests, $"Trop de tentatives échouées. Réessayez dans {remaining}s.");
+
+        if (!_setupCode.Matches(form.Code))
+        {
+            _auth.RecordFailedAttempt(ip);
+            _audit.Log("auth", "warn", "setup_code_failed", "setup-wizard", ip, "Code d'installation incorrect.", success: false);
+            return await GatePage(StatusCodes.Status403Forbidden, "Code d'installation incorrect.");
+        }
+
+        if (!_setup.IsCompleted)
+        {
+            _setupCode.Unlock(HttpContext);
+            return LocalRedirect("/");
+        }
+
+        if (form.Password != form.PasswordConfirm)
+            return await GatePage(StatusCodes.Status400BadRequest, "Les mots de passe ne correspondent pas.");
+
+        var (ok, message, token) = _auth.UpdateConfig(new AuthConfigUpdateRequest
+        {
+            Enabled = true,
+            Username = form.Username,
+            Password = form.Password
+        }, ip, HttpContext.Request.Headers.UserAgent.ToString());
+        if (!ok)
+            return await GatePage(StatusCodes.Status400BadRequest, message);
+
+        _auth.SetSessionCookie(HttpContext, token!);
+        _setupCode.Discard();
+        _audit.Log("auth", "info", "password_created", _auth.Username, ip,
+            "Mot de passe administrateur créé avec le code d'installation.", success: true);
+        return LocalRedirect("/");
+
+        async Task<IActionResult> GatePage(int statusCode, string error)
+        {
+            await SetupGatePage.WriteAsync(HttpContext, _setupCode, _setup.IsCompleted, statusCode, error, form.Username);
+            return new EmptyResult();
+        }
+    }
+
+    /// <summary>Après un code refusé, l'adresse affichée est celle-ci : la recharger doit ramener au formulaire.</summary>
+    [HttpGet("unlock")]
+    public IActionResult UnlockPage() => LocalRedirect("/");
 
     [HttpPost("test-webhook")]
     public async Task<IActionResult> TestWebhook([FromBody] TestWebhookRequest req)
@@ -143,27 +215,20 @@ public class SetupController : ControllerBase
                 return BadRequest(new { ok = false, message = "Fuseau horaire invalide." });
         }
 
-        // 2. Configuration Authentification / Page de connexion
-        string? issuedToken = null;
-        if (req.Auth != null)
+        // 2. Compte administrateur : obligatoire, le panel reste bloqué sans lui
+        var ua = HttpContext.Request.Headers.UserAgent.ToString();
+        var (authOk, authMsg, issuedToken) = _auth.UpdateConfig(new AuthConfigUpdateRequest
         {
-            var ua = HttpContext.Request.Headers.UserAgent.ToString();
-            var (authOk, authMsg, token) = _auth.UpdateConfig(new AuthConfigUpdateRequest
-            {
-                Enabled = req.Auth.Enabled,
-                Username = req.Auth.Username,
-                Password = req.Auth.Password
-            }, ip, ua);
+            Enabled = req.Auth?.Enabled ?? false,
+            Username = req.Auth?.Username,
+            Password = req.Auth?.Password
+        }, ip, ua);
 
-            if (!authOk)
-                return BadRequest(new { ok = false, message = authMsg });
+        if (!authOk)
+            return BadRequest(new { ok = false, message = authMsg });
 
-            issuedToken = token;
-            if (!string.IsNullOrEmpty(token))
-                _auth.SetSessionCookie(HttpContext, token);
-            else if (!req.Auth.Enabled)
-                _auth.ClearSessionCookie(HttpContext);
-        }
+        _auth.SetSessionCookie(HttpContext, issuedToken!);
+        _setupCode.Discard();
 
         // 3. Configuration Alertes Discord + Commandes sensibles + Daily Digest
         if (req.Discord != null)
@@ -232,17 +297,13 @@ public class SetupController : ControllerBase
         });
     }
 
+    /// <summary>Conservé pour les Dashboards déjà installés, dont l'assistant propose encore de passer cette étape.</summary>
     [HttpPost("skip")]
     public IActionResult Skip()
     {
         if (!IsSetupStillOpen())
             return NotFound();
 
-        _setup.MarkCompleted(skipped: true);
-        _audit.Log("system", "info", "setup_skipped",
-            "setup-wizard", AuditService.GetClientIp(HttpContext),
-            "Assistant de première configuration ignoré et verrouillé.", success: true);
-
-        return Ok(new { ok = true, message = "Assistant ignoré et verrouillé." });
+        return BadRequest(new { ok = false, message = "Un mot de passe est obligatoire : l'assistant ne peut pas être ignoré." });
     }
 }
