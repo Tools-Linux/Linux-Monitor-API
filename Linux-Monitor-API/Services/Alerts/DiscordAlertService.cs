@@ -48,6 +48,7 @@ public class DiscordAlertService : BackgroundService
     private readonly InformationServices _infoService;
     private readonly VersionService _versionService;
     private readonly ConcurrentDictionary<string, string> _notifiedVersions = new(StringComparer.Ordinal);
+    private volatile bool _diskAlertNotified;
 
     private AlertConfig _config;
 
@@ -665,7 +666,15 @@ public class DiscordAlertService : BackgroundService
 
         if (disk.Usage >= cfg.Thresholds.Disk)
         {
-            triggered.Add(("disk", "Occupation disque élevée", $"{disk.Usage:F1}% ({disk.UsedGb:F1}/{disk.TotalGb:F1} GB)", $"{cfg.Thresholds.Disk:F0}%", disk.Usage >= 90));
+            // Alerte disque envoyée 1 seule fois jusqu'à ce que l'occupation redescende sous (seuil - 3%)
+            if (!_diskAlertNotified)
+            {
+                triggered.Add(("disk", "Occupation disque élevée", $"{disk.Usage:F1}% ({disk.UsedGb:F1}/{disk.TotalGb:F1} GB)", $"{cfg.Thresholds.Disk:F0}%", disk.Usage >= 90));
+            }
+        }
+        else if (disk.Usage < Math.Max(0, cfg.Thresholds.Disk - 3))
+        {
+            _diskAlertNotified = false;
         }
 
         if (cpu.TempCpu.HasValue && cpu.TempCpu.Value >= cfg.Thresholds.Temp)
@@ -737,7 +746,11 @@ public class DiscordAlertService : BackgroundService
         if (ok)
         {
             foreach (var item in toSend)
+            {
                 _lastSent[item.Key] = now;
+                if (item.Key == "disk")
+                    _diskAlertNotified = true;
+            }
         }
     }
 
