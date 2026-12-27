@@ -13,6 +13,7 @@ using Linux_Monitor_API.Services.Accounts;
 using Linux_Monitor_API.Services.Memory;
 using Linux_Monitor_API.Services.Modules;
 using Linux_Monitor_API.Services.Network;
+using Linux_Monitor_API.Services.Nodes;
 using Linux_Monitor_API.Services.Power;
 using Linux_Monitor_API.Services.Processes;
 using Linux_Monitor_API.Services.Services;
@@ -110,6 +111,7 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<DiscordAlertServic
 builder.Services.AddSingleton<SetupService>();
 builder.Services.AddSingleton<SetupCodeService>();
 builder.Services.AddSingleton<PowerService>();
+builder.Services.AddSingleton<NodesService>();
 builder.Services.AddHostedService<SensitiveCommandMonitorService>();
 
 builder.Services.AddEndpointsApiExplorer();
@@ -255,11 +257,40 @@ app.Use(async (context, next) =>
 
             if (hasPassword && !auth.ValidateRequest(context))
             {
-                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-                context.Response.ContentType = "application/json";
-                await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Authentification requise.\"}");
-                return;
+                // Autoriser un serveur Master distant via X-Node-Api-Key (hors /api/auth, /api/setup, /api/nodes)
+                var nodesSvc = context.RequestServices.GetRequiredService<NodesService>();
+                var providedKey = context.Request.Headers["X-Node-Api-Key"].FirstOrDefault();
+                var keyStatus = !NodeProxyHandler.IsMasterOnlyPath(path)
+                    ? nodesSvc.ValidateIncomingAgentKey(providedKey, context.Request.Method)
+                    : NodeKeyValidationResult.NoHeader;
+
+                if (keyStatus == NodeKeyValidationResult.ReadOnlyBlocked)
+                {
+                    context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    context.Response.ContentType = "application/json";
+                    await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Ce node est configuré en mode lecture seule (actions distantes désactivées).\"}");
+                    return;
+                }
+
+                if (keyStatus != NodeKeyValidationResult.Allowed)
+                {
+                    context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                    context.Response.ContentType = "application/json";
+                    await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Authentification requise.\"}");
+                    return;
+                }
             }
+        }
+    }
+
+    // Proxy transparent Master → Node distant uniquement si l'utilisateur est authentifié sur le Master
+    var isMasterAuthenticated = (hasPassword && auth.ValidateRequest(context)) || (!hasPassword && setupUnlocked);
+    if (isMasterAuthenticated)
+    {
+        var proxyNodes = context.RequestServices.GetRequiredService<NodesService>();
+        if (await NodeProxyHandler.TryProxyAsync(context, proxyNodes))
+        {
+            return;
         }
     }
 
