@@ -34,8 +34,10 @@ public class NodeRecord
 public class NodeAgentConfig
 {
     public bool Enabled { get; set; }
-    /// <summary>"readonly" (GET/HEAD uniquement) ou "full" (contrôle complet).</summary>
+    /// <summary>"readonly" (GET/HEAD uniquement sur métriques) ou "full" (contrôle complet).</summary>
     public string Permission { get; set; } = "readonly";
+    /// <summary>Liste optionnelle d'IPs Master autorisées (séparées par virgules). Vide = toutes IPs avec clé valide.</summary>
+    public List<string> AllowedMasterIps { get; set; } = [];
     public string ApiKeyHash { get; set; } = "";
     public string ApiKeyPreview { get; set; } = "";
     public string UpdatedAt { get; set; } = "";
@@ -70,6 +72,8 @@ public enum NodeKeyValidationResult
 {
     NoHeader,
     Disabled,
+    RateLimited,
+    IpNotAllowed,
     Invalid,
     ReadOnlyBlocked,
     Allowed
@@ -83,6 +87,10 @@ public class NodesService
     private List<NodeRecord> _nodes = [];
     private NodeAgentConfig _agent = new();
     private readonly ConcurrentDictionary<string, AgentActiveConnection> _activeMasterConnections = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, (int Failures, DateTimeOffset LockedUntil)> _keyFailures = new(StringComparer.OrdinalIgnoreCase);
+
+    private const int MaxKeyFailures = 5;
+    private static readonly TimeSpan KeyLockoutDuration = TimeSpan.FromMinutes(10);
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -94,23 +102,27 @@ public class NodesService
     private static readonly HttpClient SecureClient = new(new SocketsHttpHandler
     {
         PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-        ConnectTimeout = TimeSpan.FromSeconds(4)
+        ConnectTimeout = TimeSpan.FromSeconds(4),
+        AllowAutoRedirect = false, // Anti-SSRF : ne jamais suivre un redirect 3xx d'un node compromis
+        UseCookies = false
     })
     {
-        Timeout = TimeSpan.FromSeconds(25)
+        Timeout = TimeSpan.FromSeconds(20)
     };
 
     private static readonly HttpClient InsecureClient = new(new SocketsHttpHandler
     {
         PooledConnectionLifetime = TimeSpan.FromMinutes(2),
         ConnectTimeout = TimeSpan.FromSeconds(4),
+        AllowAutoRedirect = false,
+        UseCookies = false,
         SslOptions = new System.Net.Security.SslClientAuthenticationOptions
         {
             RemoteCertificateValidationCallback = (_, _, _, _) => true
         }
     })
     {
-        Timeout = TimeSpan.FromSeconds(25)
+        Timeout = TimeSpan.FromSeconds(20)
     };
 
     public NodesService()
@@ -273,6 +285,7 @@ public class NodesService
             {
                 enabled = _agent.Enabled,
                 permission = _agent.Permission,
+                allowedMasterIps = _agent.AllowedMasterIps ?? [],
                 hasKey = !string.IsNullOrEmpty(_agent.ApiKeyHash),
                 apiKeyPreview = _agent.ApiKeyPreview,
                 updatedAt = _agent.UpdatedAt,
@@ -281,15 +294,38 @@ public class NodesService
         }
     }
 
-    public (bool Ok, string Message, string? GeneratedKey) UpdateAgentConfig(bool enabled, string? permission)
+    public (bool Ok, string Message, string? GeneratedKey) UpdateAgentConfig(
+        bool enabled,
+        string? permission,
+        IEnumerable<string>? allowedMasterIps = null)
     {
         var perm = string.Equals(permission, "full", StringComparison.OrdinalIgnoreCase) ? "full" : "readonly";
         string? generatedKey = null;
+
+        List<string>? sanitizedIps = null;
+        if (allowedMasterIps != null)
+        {
+            sanitizedIps = [];
+            foreach (var raw in allowedMasterIps)
+            {
+                var trimmed = (raw ?? "").Trim();
+                if (string.IsNullOrEmpty(trimmed)) continue;
+                if (!IPAddress.TryParse(trimmed, out var parsedIp))
+                    return (false, $"Adresse IP Master invalide : {trimmed}", null);
+                var normalized = NormalizeIp(parsedIp);
+                if (!sanitizedIps.Contains(normalized, StringComparer.OrdinalIgnoreCase))
+                    sanitizedIps.Add(normalized);
+            }
+        }
 
         lock (_lock)
         {
             _agent.Enabled = enabled;
             _agent.Permission = perm;
+            if (sanitizedIps != null)
+            {
+                _agent.AllowedMasterIps = sanitizedIps;
+            }
             if (!enabled)
             {
                 _activeMasterConnections.Clear();
@@ -349,29 +385,47 @@ public class NodesService
     public (NodeKeyValidationResult Result, string Permission) ValidateIncomingAgentKey(
         string? providedKey,
         string httpMethod,
-        PathString path)
+        PathString path,
+        string clientIp)
     {
         if (string.IsNullOrWhiteSpace(providedKey))
             return (NodeKeyValidationResult.NoHeader, "readonly");
 
+        var normIp = NormalizeIpString(clientIp);
+        if (_keyFailures.TryGetValue(normIp, out var failState) && failState.LockedUntil > DateTimeOffset.UtcNow)
+            return (NodeKeyValidationResult.RateLimited, "readonly");
+
         bool enabled;
         string storedHash;
         string permission;
+        List<string> allowedIps;
         lock (_lock)
         {
             enabled = _agent.Enabled;
             storedHash = _agent.ApiKeyHash;
             permission = _agent.Permission;
+            allowedIps = _agent.AllowedMasterIps?.ToList() ?? [];
         }
 
         if (!enabled || string.IsNullOrEmpty(storedHash))
             return (NodeKeyValidationResult.Disabled, permission);
 
+        // Vérifier la liste blanche d'IPs Master si configurée (bloque même avec une clé volée)
+        if (allowedIps.Count > 0 && !allowedIps.Contains(normIp, StringComparer.OrdinalIgnoreCase))
+        {
+            return (NodeKeyValidationResult.IpNotAllowed, permission);
+        }
+
         var incomingHash = ComputeSha256Hex(providedKey.Trim());
         var a = Encoding.UTF8.GetBytes(incomingHash);
         var b = Encoding.UTF8.GetBytes(storedHash);
         if (a.Length != b.Length || !CryptographicOperations.FixedTimeEquals(a, b))
+        {
+            RecordKeyFailure(normIp);
             return (NodeKeyValidationResult.Invalid, permission);
+        }
+
+        _keyFailures.TryRemove(normIp, out _);
 
         var isFull = string.Equals(permission, "full", StringComparison.OrdinalIgnoreCase);
         if (!isFull)
@@ -384,14 +438,53 @@ public class NodesService
         return (NodeKeyValidationResult.Allowed, permission);
     }
 
+    private void RecordKeyFailure(string normIp)
+    {
+        _keyFailures.AddOrUpdate(
+            normIp,
+            _ => (1, DateTimeOffset.MinValue),
+            (_, cur) =>
+            {
+                var nextCount = cur.LockedUntil > DateTimeOffset.UtcNow ? cur.Failures : cur.Failures + 1;
+                var lockUntil = nextCount >= MaxKeyFailures
+                    ? DateTimeOffset.UtcNow.Add(KeyLockoutDuration)
+                    : DateTimeOffset.MinValue;
+                return (nextCount, lockUntil);
+            });
+    }
+
+    private static string NormalizeIp(IPAddress ip) =>
+        ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4().ToString() : ip.ToString();
+
+    private static string NormalizeIpString(string? ip)
+    {
+        var raw = (ip ?? "").Trim();
+        return IPAddress.TryParse(raw, out var parsed) ? NormalizeIp(parsed) : raw;
+    }
+
+    public static string SanitizeHostLabel(string? raw, string fallback)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return fallback;
+        var sb = new StringBuilder(Math.Min(raw.Length, 64));
+        foreach (var ch in raw.Trim())
+        {
+            if (char.IsLetterOrDigit(ch) || ch is '-' or '_' or '.')
+            {
+                sb.Append(ch);
+                if (sb.Length >= 64) break;
+            }
+        }
+        return sb.Length > 0 ? sb.ToString() : fallback;
+    }
+
     /// <summary>
     /// Enregistre une connexion Master active. Retourne true s'il s'agit d'une nouvelle session Master (pour journal d'audit).
     /// </summary>
     public bool RecordMasterConnection(string ip, string? masterHost, string endpoint, string permission)
     {
-        var cleanIp = string.IsNullOrWhiteSpace(ip) ? "inconnu" : ip.Trim();
-        var cleanHost = string.IsNullOrWhiteSpace(masterHost) ? cleanIp : masterHost.Trim();
-        if (cleanHost.Length > 80) cleanHost = cleanHost[..80];
+        var cleanIp = NormalizeIpString(ip);
+        if (string.IsNullOrEmpty(cleanIp)) cleanIp = "inconnu";
+        var cleanHost = SanitizeHostLabel(masterHost, cleanIp);
 
         var now = DateTimeOffset.UtcNow;
         var nowIso = now.ToString("O");
@@ -571,7 +664,7 @@ public class NodesService
             return (false, "", "Les identifiants intégrés dans l'URL ne sont pas autorisés.");
 
         var host = uri.Host.ToLowerInvariant();
-        if (host == "169.254.169.254" || host == "metadata.google.internal")
+        if (host is "169.254.169.254" or "169.254.170.2" or "metadata.google.internal" or "0.0.0.0" or "[fd00:ec2::254]")
             return (false, "", "Adresse cible interdite par la politique de sécurité.");
 
         var normalized = $"{uri.Scheme}://{uri.Authority}{uri.AbsolutePath}".TrimEnd('/');

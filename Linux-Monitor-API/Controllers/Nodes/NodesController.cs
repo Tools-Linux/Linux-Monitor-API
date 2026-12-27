@@ -18,6 +18,7 @@ public class UpdateAgentConfigRequest
 {
     public bool Enabled { get; set; }
     public string Permission { get; set; } = "readonly";
+    public List<string>? AllowedMasterIps { get; set; }
 }
 
 [ApiController]
@@ -163,7 +164,10 @@ public class NodesController : ControllerBase
     [HttpPut("agent")]
     public IActionResult UpdateAgentConfig([FromBody] UpdateAgentConfigRequest req)
     {
-        var (ok, message, generatedKey) = _nodes.UpdateAgentConfig(req.Enabled, req.Permission);
+        var (ok, message, generatedKey) = _nodes.UpdateAgentConfig(req.Enabled, req.Permission, req.AllowedMasterIps);
+        if (!ok)
+            return BadRequest(new { ok = false, message });
+
         _audit.Log(
             "security",
             "warn",

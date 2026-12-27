@@ -29,6 +29,39 @@ public static class NodeProxyHandler
         if (string.IsNullOrEmpty(targetId) || string.Equals(targetId, "local", StringComparison.OrdinalIgnoreCase))
             return false;
 
+        // Anti-boucle & anti-rebond : un node déjà appelé en tant que proxy ou par X-Node-Api-Key ne peut jamais re-proxifier
+        if (context.Request.Headers.ContainsKey("X-Forwarded-By") || context.Request.Headers.ContainsKey("X-Node-Api-Key"))
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            context.Response.ContentType = "application/json";
+            await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Le chaînage de proxy entre nodes est interdit.\"}");
+            return true;
+        }
+
+        // Anti-traversée de chemin / injection d'en-tête
+        var rawPath = path.Value ?? "";
+        var rawQuery = context.Request.QueryString.Value ?? "";
+        if (rawPath.Contains("..", StringComparison.Ordinal) ||
+            rawPath.Contains('\\') ||
+            rawPath.Contains('\r') || rawPath.Contains('\n') ||
+            rawPath.Contains("%2e%2e", StringComparison.OrdinalIgnoreCase) ||
+            rawQuery.Contains('\r') || rawQuery.Contains('\n'))
+        {
+            context.Response.StatusCode = StatusCodes.Status400BadRequest;
+            context.Response.ContentType = "application/json";
+            await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Requête invalide bloquée par le filtre de sécurité.\"}");
+            return true;
+        }
+
+        // Limite de taille du corps relayé (10 Mo max)
+        if (context.Request.ContentLength is > 10 * 1024 * 1024)
+        {
+            context.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+            context.Response.ContentType = "application/json";
+            await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Corps de requête trop volumineux pour le relais Node.\"}");
+            return true;
+        }
+
         var node = nodes.GetRecordById(targetId);
         if (node == null)
         {

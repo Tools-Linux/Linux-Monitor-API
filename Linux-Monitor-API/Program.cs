@@ -259,10 +259,35 @@ app.Use(async (context, next) =>
             {
                 // Autoriser un serveur Master distant via X-Node-Api-Key (hors /api/auth, /api/setup, /api/nodes)
                 var nodesSvc = context.RequestServices.GetRequiredService<NodesService>();
+                var clientIp = AuditService.GetClientIp(context);
                 var providedKey = context.Request.Headers["X-Node-Api-Key"].FirstOrDefault();
                 var (keyStatus, keyPerm) = !NodeProxyHandler.IsMasterOnlyPath(path)
-                    ? nodesSvc.ValidateIncomingAgentKey(providedKey, context.Request.Method, path)
+                    ? nodesSvc.ValidateIncomingAgentKey(providedKey, context.Request.Method, path, clientIp)
                     : (NodeKeyValidationResult.NoHeader, "readonly");
+
+                if (keyStatus == NodeKeyValidationResult.RateLimited)
+                {
+                    context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                    context.Response.ContentType = "application/json";
+                    await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Trop de tentatives de clé Node API invalides. IP temporairement bloquée (10 min).\"}");
+                    return;
+                }
+
+                if (keyStatus == NodeKeyValidationResult.IpNotAllowed)
+                {
+                    context.RequestServices.GetRequiredService<AuditService>().Log(
+                        "security",
+                        "critical",
+                        "IP Master non autorisée (Node Agent)",
+                        "node-agent",
+                        clientIp,
+                        $"Tentative d'accès Node API refusée : IP {clientIp} absente de la liste blanche Master.",
+                        false);
+                    context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    context.Response.ContentType = "application/json";
+                    await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Votre adresse IP n'est pas autorisée à interroger ce node.\"}");
+                    return;
+                }
 
                 if (keyStatus == NodeKeyValidationResult.ReadOnlyBlocked)
                 {
@@ -270,6 +295,18 @@ app.Use(async (context, next) =>
                     context.Response.ContentType = "application/json";
                     await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Mode lecture seule strict actif sur ce node : cet accès sensible ou cette action est bloqué.\"}");
                     return;
+                }
+
+                if (keyStatus == NodeKeyValidationResult.Invalid)
+                {
+                    context.RequestServices.GetRequiredService<AuditService>().Log(
+                        "security",
+                        "critical",
+                        "Clé Node API invalide",
+                        "node-agent",
+                        clientIp,
+                        $"Clé X-Node-Api-Key rejetée depuis {clientIp} sur {path.Value}.",
+                        false);
                 }
 
                 if (keyStatus != NodeKeyValidationResult.Allowed)
@@ -281,7 +318,6 @@ app.Use(async (context, next) =>
                 }
 
                 // Enregistrer la connexion Master active sur ce Node (alerte visible dans Serveurs / Nodes)
-                var clientIp = AuditService.GetClientIp(context);
                 var masterHost = context.Request.Headers["X-Master-Host"].FirstOrDefault();
                 if (nodesSvc.RecordMasterConnection(clientIp, masterHost, path.Value ?? "/api", keyPerm))
                 {
@@ -290,9 +326,9 @@ app.Use(async (context, next) =>
                         "nodes",
                         "info",
                         "Connexion Master établie",
-                        masterHost ?? clientIp,
+                        NodesService.SanitizeHostLabel(masterHost, clientIp),
                         clientIp,
-                        $"Un serveur Master ({masterHost ?? clientIp}) s'est connecté en mode {(keyPerm == "full" ? "Contrôle complet" : "Lecture seule")}.",
+                        $"Un serveur Master ({NodesService.SanitizeHostLabel(masterHost, clientIp)}) s'est connecté en mode {(keyPerm == "full" ? "Contrôle complet" : "Lecture seule")}.",
                         true);
                 }
             }
