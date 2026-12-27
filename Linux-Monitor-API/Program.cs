@@ -24,7 +24,6 @@ using Linux_Monitor_API.Websocket;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.Extensions.FileProviders;
 
-// Support SSH CLI check: dotnet Linux-Monitor-API.dll --version
 if (args.Any(a => a is "--version" or "-v" or "version"))
 {
     var verSvc = new VersionService();
@@ -120,7 +119,6 @@ builder.Services.AddSwaggerGen();
 
 var app = builder.Build();
 
-// Créé avant l'ouverture du port : install.sh peut afficher le code dès que l'API répond
 var setupCode = app.Services.GetRequiredService<SetupCodeService>();
 if (app.Services.GetRequiredService<AuthService>().IsEnabled)
 {
@@ -139,9 +137,6 @@ if (enableSwagger)
     app.UseSwagger();
     app.UseSwaggerUI();
 }
-
-// Seul un proxy de confiance peut annoncer l'IP du client (X-Forwarded-For). Un proxy installé sur ce
-// serveur l'est par défaut ; les autres se déclarent dans TRUSTED_PROXIES.
 var forwardedHeaders = new ForwardedHeadersOptions
 {
     ForwardedHeaders = ForwardedHeaders.XForwardedProto | ForwardedHeaders.XForwardedFor
@@ -158,10 +153,9 @@ foreach (var entry in trustedProxies)
         Console.Error.WriteLine($"TRUSTED_PROXIES : entrée ignorée, IP ou réseau CIDR attendu : {entry}");
 }
 if (trustedProxies.Length > 0)
-    forwardedHeaders.ForwardLimit = null; // plusieurs proxys à la suite : chacun doit être de confiance
+    forwardedHeaders.ForwardLimit = null;
 app.UseForwardedHeaders(forwardedHeaders);
 
-// Security response headers
 app.Use(async (context, next) =>
 {
     context.Response.Headers["X-Content-Type-Options"] = "nosniff";
@@ -205,8 +199,6 @@ app.Use(async (context, next) =>
     await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Linux-Monitor est en maintenance. Réessayez dans quelques instants.\"}");
 });
 
-// Contrôle d'accès. Sans mot de passe, seul l'assistant est accessible, et uniquement avec le code
-// d'installation. Ensuite, /api/* et /ws/* exigent une session valide.
 app.Use(async (context, next) =>
 {
     var path = context.Request.Path;
@@ -240,8 +232,7 @@ app.Use(async (context, next) =>
                 path.Equals("/api/setup/complete", StringComparison.OrdinalIgnoreCase) ||
                 path.Equals("/api/setup/skip", StringComparison.OrdinalIgnoreCase) ||
                 path.Equals("/api/setup/test-webhook", StringComparison.OrdinalIgnoreCase);
-
-            // Une fois le mot de passe créé, /api/setup/* n'existe plus (404)
+            
             if (hasPassword && isSetupActionRoute)
             {
                 context.Response.StatusCode = StatusCodes.Status404NotFound;
@@ -258,7 +249,6 @@ app.Use(async (context, next) =>
 
             if (hasPassword && !auth.ValidateRequest(context))
             {
-                // Autoriser un serveur Master distant via X-Node-Api-Key (hors /api/auth, /api/setup, /api/nodes)
                 var nodesSvc = context.RequestServices.GetRequiredService<NodesService>();
                 var clientIp = AuditService.GetClientIp(context);
                 var providedKey = context.Request.Headers["X-Node-Api-Key"].FirstOrDefault();
@@ -317,8 +307,7 @@ app.Use(async (context, next) =>
                     await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Authentification requise.\"}");
                     return;
                 }
-
-                // Enregistrer la connexion Master active sur ce Node (alerte visible dans Serveurs / Nodes)
+                
                 var masterHost = context.Request.Headers["X-Master-Host"].FirstOrDefault();
                 if (nodesSvc.RecordMasterConnection(clientIp, masterHost, path.Value ?? "/api", keyPerm))
                 {
@@ -335,8 +324,7 @@ app.Use(async (context, next) =>
             }
         }
     }
-
-    // Proxy transparent Master → Node distant uniquement si l'utilisateur est authentifié sur le Master
+    
     var isMasterAuthenticated = (hasPassword && auth.ValidateRequest(context)) || (!hasPassword && setupUnlocked);
     if (isMasterAuthenticated)
     {
@@ -357,7 +345,6 @@ app.UseWebSockets(new WebSocketOptions
     KeepAliveInterval = TimeSpan.FromSeconds(30)
 });
 
-// Optional static hosting for built Dashboard (wwwroot or FRONTEND_DIST_PATH)
 var frontendDist = Environment.GetEnvironmentVariable("FRONTEND_DIST_PATH");
 if (string.IsNullOrWhiteSpace(frontendDist))
 {
@@ -449,7 +436,6 @@ app.Map("/ws/services", async context =>
 
 app.MapControllers();
 
-// SPA fallback if serving frontend
 if (!string.IsNullOrWhiteSpace(frontendDist) && Directory.Exists(frontendDist))
 {
     var indexFile = Path.Combine(Path.GetFullPath(frontendDist), "index.html");
