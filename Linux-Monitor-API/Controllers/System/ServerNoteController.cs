@@ -167,18 +167,19 @@ public class ServerNoteController : ControllerBase
                 _ => ("Note d'intervention", 0x3B82F6)
             };
 
-            syncedDiscord = await _discord.SendModuleEmbedAsync(
+            var (sentOk, _) = await _discord.SendModuleEmbedAsync(
                 "Journal d'interventions",
                 $"📝 {catLabel} — {author}",
                 message,
                 color,
-                new (string, string, bool)[]
+                new object[]
                 {
-                    ("Auteur", $"{author} ({PanelRoles.LabelFr(authorRole)})", true),
-                    ("Catégorie", catLabel, true)
+                    new { name = "Auteur", value = $"{author} ({PanelRoles.LabelFr(authorRole)})", inline = true },
+                    new { name = "Catégorie", value = catLabel, inline = true }
                 },
                 overrideWebhookUrl: null,
                 ct: ct);
+            syncedDiscord = sentOk;
         }
 
         long id;
