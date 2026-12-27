@@ -48,6 +48,7 @@ public static class NodeProxyHandler
         using var forwardReq = new HttpRequestMessage(new HttpMethod(context.Request.Method), targetUrl);
         forwardReq.Headers.Add("X-Node-Api-Key", node.ApiKey);
         forwardReq.Headers.Add("X-Forwarded-By", "Linux-Monitor-Master");
+        forwardReq.Headers.Add("X-Master-Host", Environment.MachineName);
 
         if (context.Request.ContentLength > 0 || context.Request.Headers.ContainsKey("Transfer-Encoding"))
         {

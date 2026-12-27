@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
@@ -6,6 +7,18 @@ using System.Text;
 using System.Text.Json;
 
 namespace Linux_Monitor_API.Services.Nodes;
+
+public class AgentActiveConnection
+{
+    public string MasterIp { get; set; } = "";
+    public string MasterHost { get; set; } = "";
+    public string Permission { get; set; } = "readonly";
+    public string FirstSeenAt { get; set; } = "";
+    public string LastSeenAt { get; set; } = "";
+    public long LastSeenUnix { get; set; }
+    public int RequestCount { get; set; }
+    public string LastEndpoint { get; set; } = "";
+}
 
 public class NodeRecord
 {
@@ -69,6 +82,7 @@ public class NodesService
     private readonly object _lock = new();
     private List<NodeRecord> _nodes = [];
     private NodeAgentConfig _agent = new();
+    private readonly ConcurrentDictionary<string, AgentActiveConnection> _activeMasterConnections = new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -236,6 +250,23 @@ public class NodesService
     // -------------------------------------------------------------------------
     public object GetAgentPublicConfig()
     {
+        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var active = _activeMasterConnections.Values
+            .Where(c => nowUnix - c.LastSeenUnix <= 300) // 5 minutes
+            .OrderByDescending(c => c.LastSeenUnix)
+            .Select(c => new
+            {
+                masterIp = c.MasterIp,
+                masterHost = c.MasterHost,
+                permission = c.Permission,
+                firstSeenAt = c.FirstSeenAt,
+                lastSeenAt = c.LastSeenAt,
+                secondsAgo = Math.Max(0, (int)(nowUnix - c.LastSeenUnix)),
+                requestCount = c.RequestCount,
+                lastEndpoint = c.LastEndpoint
+            })
+            .ToList();
+
         lock (_lock)
         {
             return new
@@ -244,7 +275,8 @@ public class NodesService
                 permission = _agent.Permission,
                 hasKey = !string.IsNullOrEmpty(_agent.ApiKeyHash),
                 apiKeyPreview = _agent.ApiKeyPreview,
-                updatedAt = _agent.UpdatedAt
+                updatedAt = _agent.UpdatedAt,
+                activeConnections = active
             };
         }
     }
@@ -258,6 +290,10 @@ public class NodesService
         {
             _agent.Enabled = enabled;
             _agent.Permission = perm;
+            if (!enabled)
+            {
+                _activeMasterConnections.Clear();
+            }
             if (enabled && string.IsNullOrEmpty(_agent.ApiKeyHash))
             {
                 generatedKey = CreateNewKeyLocked();
@@ -268,7 +304,7 @@ public class NodesService
 
         return (true,
             enabled
-                ? $"Mode Node Agent activé ({(perm == "full" ? "Contrôle complet" : "Lecture seule")})."
+                ? $"Mode Node Agent activé ({(perm == "full" ? "Contrôle complet" : "Lecture seule stricte")})."
                 : "Mode Node Agent désactivé.",
             generatedKey);
     }
@@ -279,15 +315,44 @@ public class NodesService
         {
             var key = CreateNewKeyLocked();
             _agent.UpdatedAt = DateTime.UtcNow.ToString("O");
+            _activeMasterConnections.Clear();
             SaveAgentLocked();
             return key;
         }
     }
 
-    public NodeKeyValidationResult ValidateIncomingAgentKey(string? providedKey, string httpMethod)
+    /// <summary>
+    /// En mode « readonly », seules les métriques système non sensibles en GET/HEAD sont autorisées.
+    /// Les journaux, logs comptes, audit, webhooks Discord, dossiers du disque, modules, sauvegardes et actions sont bloqués.
+    /// </summary>
+    public static bool IsReadOnlyAllowedPath(PathString path)
+    {
+        var p = (path.Value ?? "").TrimEnd('/').ToLowerInvariant();
+        return p is "/api/health"
+            or "/api/version"
+            or "/api/dashboard"
+            or "/api/cpu"
+            or "/api/memory"
+            or "/api/disk"
+            or "/api/disk/prediction"
+            or "/api/gpu"
+            or "/api/information"
+            or "/api/processes"
+            or "/api/services"
+            or "/api/history"
+            or "/api/updates"
+            or "/api/network"
+            or "/api/network/ddos"
+            or "/api/network/ping";
+    }
+
+    public (NodeKeyValidationResult Result, string Permission) ValidateIncomingAgentKey(
+        string? providedKey,
+        string httpMethod,
+        PathString path)
     {
         if (string.IsNullOrWhiteSpace(providedKey))
-            return NodeKeyValidationResult.NoHeader;
+            return (NodeKeyValidationResult.NoHeader, "readonly");
 
         bool enabled;
         string storedHash;
@@ -300,19 +365,83 @@ public class NodesService
         }
 
         if (!enabled || string.IsNullOrEmpty(storedHash))
-            return NodeKeyValidationResult.Disabled;
+            return (NodeKeyValidationResult.Disabled, permission);
 
         var incomingHash = ComputeSha256Hex(providedKey.Trim());
         var a = Encoding.UTF8.GetBytes(incomingHash);
         var b = Encoding.UTF8.GetBytes(storedHash);
         if (a.Length != b.Length || !CryptographicOperations.FixedTimeEquals(a, b))
-            return NodeKeyValidationResult.Invalid;
+            return (NodeKeyValidationResult.Invalid, permission);
 
-        var isReadOnlyMethod = HttpMethods.IsGet(httpMethod) || HttpMethods.IsHead(httpMethod);
-        if (!isReadOnlyMethod && !string.Equals(permission, "full", StringComparison.OrdinalIgnoreCase))
-            return NodeKeyValidationResult.ReadOnlyBlocked;
+        var isFull = string.Equals(permission, "full", StringComparison.OrdinalIgnoreCase);
+        if (!isFull)
+        {
+            var isReadOnlyMethod = HttpMethods.IsGet(httpMethod) || HttpMethods.IsHead(httpMethod);
+            if (!isReadOnlyMethod || !IsReadOnlyAllowedPath(path))
+                return (NodeKeyValidationResult.ReadOnlyBlocked, permission);
+        }
 
-        return NodeKeyValidationResult.Allowed;
+        return (NodeKeyValidationResult.Allowed, permission);
+    }
+
+    /// <summary>
+    /// Enregistre une connexion Master active. Retourne true s'il s'agit d'une nouvelle session Master (pour journal d'audit).
+    /// </summary>
+    public bool RecordMasterConnection(string ip, string? masterHost, string endpoint, string permission)
+    {
+        var cleanIp = string.IsNullOrWhiteSpace(ip) ? "inconnu" : ip.Trim();
+        var cleanHost = string.IsNullOrWhiteSpace(masterHost) ? cleanIp : masterHost.Trim();
+        if (cleanHost.Length > 80) cleanHost = cleanHost[..80];
+
+        var now = DateTimeOffset.UtcNow;
+        var nowIso = now.ToString("O");
+        var nowUnix = now.ToUnixTimeSeconds();
+        var key = $"{cleanIp}|{cleanHost}";
+        var isNewConnection = false;
+
+        _activeMasterConnections.AddOrUpdate(
+            key,
+            _ =>
+            {
+                isNewConnection = true;
+                return new AgentActiveConnection
+                {
+                    MasterIp = cleanIp,
+                    MasterHost = cleanHost,
+                    Permission = permission,
+                    FirstSeenAt = nowIso,
+                    LastSeenAt = nowIso,
+                    LastSeenUnix = nowUnix,
+                    RequestCount = 1,
+                    LastEndpoint = endpoint
+                };
+            },
+            (_, existing) =>
+            {
+                if (nowUnix - existing.LastSeenUnix > 600)
+                {
+                    isNewConnection = true;
+                    existing.FirstSeenAt = nowIso;
+                }
+                existing.Permission = permission;
+                existing.LastSeenAt = nowIso;
+                existing.LastSeenUnix = nowUnix;
+                existing.RequestCount++;
+                existing.LastEndpoint = endpoint;
+                return existing;
+            });
+
+        // Nettoyage des entrées expirées (> 15 min)
+        if (_activeMasterConnections.Count > 20)
+        {
+            foreach (var kv in _activeMasterConnections)
+            {
+                if (nowUnix - kv.Value.LastSeenUnix > 900)
+                    _activeMasterConnections.TryRemove(kv.Key, out _);
+            }
+        }
+
+        return isNewConnection;
     }
 
     // -------------------------------------------------------------------------
@@ -342,6 +471,7 @@ public class NodesService
             var client = GetHttpClient(node.AllowInsecureTls);
             using var req = new HttpRequestMessage(HttpMethod.Get, $"{node.Url}/api/dashboard");
             req.Headers.Add("X-Node-Api-Key", node.ApiKey);
+            req.Headers.Add("X-Master-Host", Environment.MachineName);
             req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
 
             using var resp = await client.SendAsync(req, cts.Token);

@@ -260,15 +260,15 @@ app.Use(async (context, next) =>
                 // Autoriser un serveur Master distant via X-Node-Api-Key (hors /api/auth, /api/setup, /api/nodes)
                 var nodesSvc = context.RequestServices.GetRequiredService<NodesService>();
                 var providedKey = context.Request.Headers["X-Node-Api-Key"].FirstOrDefault();
-                var keyStatus = !NodeProxyHandler.IsMasterOnlyPath(path)
-                    ? nodesSvc.ValidateIncomingAgentKey(providedKey, context.Request.Method)
-                    : NodeKeyValidationResult.NoHeader;
+                var (keyStatus, keyPerm) = !NodeProxyHandler.IsMasterOnlyPath(path)
+                    ? nodesSvc.ValidateIncomingAgentKey(providedKey, context.Request.Method, path)
+                    : (NodeKeyValidationResult.NoHeader, "readonly");
 
                 if (keyStatus == NodeKeyValidationResult.ReadOnlyBlocked)
                 {
                     context.Response.StatusCode = StatusCodes.Status403Forbidden;
                     context.Response.ContentType = "application/json";
-                    await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Ce node est configuré en mode lecture seule (actions distantes désactivées).\"}");
+                    await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Mode lecture seule strict actif sur ce node : cet accès sensible ou cette action est bloqué.\"}");
                     return;
                 }
 
@@ -278,6 +278,22 @@ app.Use(async (context, next) =>
                     context.Response.ContentType = "application/json";
                     await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Authentification requise.\"}");
                     return;
+                }
+
+                // Enregistrer la connexion Master active sur ce Node (alerte visible dans Serveurs / Nodes)
+                var clientIp = AuditService.GetClientIp(context);
+                var masterHost = context.Request.Headers["X-Master-Host"].FirstOrDefault();
+                if (nodesSvc.RecordMasterConnection(clientIp, masterHost, path.Value ?? "/api", keyPerm))
+                {
+                    var auditSvc = context.RequestServices.GetRequiredService<AuditService>();
+                    auditSvc.Log(
+                        "nodes",
+                        "info",
+                        "Connexion Master établie",
+                        masterHost ?? clientIp,
+                        clientIp,
+                        $"Un serveur Master ({masterHost ?? clientIp}) s'est connecté en mode {(keyPerm == "full" ? "Contrôle complet" : "Lecture seule")}.",
+                        true);
                 }
             }
         }
