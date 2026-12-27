@@ -294,6 +294,68 @@ public class DiscordAlertService : BackgroundService
         return await PostToDiscordAsync(cfg.DiscordWebhookUrl, payload, ct);
     }
 
+    public async Task<(bool Ok, string Message)> SendNodeStatusEmbedAsync(
+        string nodeName,
+        string group,
+        string nodeUrl,
+        bool isOnline,
+        string? detail,
+        int? latencyMs = null,
+        TimeSpan? downtime = null,
+        CancellationToken ct = default)
+    {
+        var cfg = GetConfig();
+        if (!cfg.Enabled || !IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl))
+            return (false, "Alertes Discord désactivées ou webhook non configuré.");
+
+        var masterHost = Environment.MachineName;
+        var title = isOnline
+            ? $"🟢 Node de retour en ligne — {nodeName}"
+            : $"🔴 Node hors ligne — {nodeName}";
+        var desc = isOnline
+            ? $"Le node **{nodeName}** ({group}) répond de nouveau depuis le Master `{masterHost}`."
+            : $"Le node **{nodeName}** ({group}) ne répond plus depuis le Master `{masterHost}`.";
+
+        var fields = new List<object>
+        {
+            new { name = "Node", value = $"`{nodeName}`", inline = true },
+            new { name = "Groupe", value = $"`{group}`", inline = true },
+            new { name = "Statut", value = isOnline ? "En ligne" : "Hors ligne", inline = true },
+            new { name = "Adresse", value = $"`{nodeUrl}`", inline = false }
+        };
+
+        if (isOnline && latencyMs.HasValue)
+            fields.Add(new { name = "Latence", value = $"`{latencyMs.Value} ms`", inline = true });
+
+        if (isOnline && downtime.HasValue)
+        {
+            var mins = Math.Max(1, (int)Math.Round(downtime.Value.TotalMinutes));
+            fields.Add(new { name = "Durée d'indisponibilité", value = mins >= 60 ? $"{mins / 60}h {mins % 60}min" : $"{mins} min", inline = true });
+        }
+
+        if (!isOnline && !string.IsNullOrWhiteSpace(detail))
+            fields.Add(new { name = "Diagnostic", value = detail.Length > 200 ? detail[..200] : detail, inline = false });
+
+        var payload = new
+        {
+            username = "Linux-Monitor • Multi-Node",
+            embeds = new[]
+            {
+                new
+                {
+                    title,
+                    description = desc,
+                    color = isOnline ? 0x10B981 : 0xEF4444,
+                    fields = fields.ToArray(),
+                    footer = new { text = $"Linux-Monitor Multi-Node • Master {masterHost}" },
+                    timestamp = DateTimeOffset.UtcNow.ToString("O")
+                }
+            }
+        };
+
+        return await PostToDiscordAsync(cfg.DiscordWebhookUrl, payload, ct);
+    }
+
     public async Task<(bool Ok, string Message)> SendSensitiveCommandEmbedAsync(
         string username,
         string source,

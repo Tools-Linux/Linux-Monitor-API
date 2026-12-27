@@ -379,7 +379,8 @@ public class NodesService
             or "/api/updates"
             or "/api/network"
             or "/api/network/ddos"
-            or "/api/network/ping";
+            or "/api/network/ping"
+            or "/api/system/note";
     }
 
     public (NodeKeyValidationResult Result, string Permission) ValidateIncomingAgentKey(

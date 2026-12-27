@@ -112,6 +112,7 @@ builder.Services.AddSingleton<SetupService>();
 builder.Services.AddSingleton<SetupCodeService>();
 builder.Services.AddSingleton<PowerService>();
 builder.Services.AddSingleton<NodesService>();
+builder.Services.AddHostedService<NodeHealthMonitorService>();
 builder.Services.AddHostedService<SensitiveCommandMonitorService>();
 
 builder.Services.AddEndpointsApiExplorer();
