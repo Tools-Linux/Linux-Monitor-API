@@ -295,6 +295,48 @@ public class DiscordAlertService : BackgroundService
         return await PostToDiscordAsync(cfg.DiscordWebhookUrl, payload, ct);
     }
 
+    /// <summary>
+    /// Envoie un embed Discord pour un module (System Updates, Speedtest, Backup).
+    /// Si overrideWebhookUrl est renseigné, il est utilisé en priorité ; sinon le webhook global du panel est utilisé.
+    /// </summary>
+    public async Task<(bool Ok, string Message)> SendModuleEmbedAsync(
+        string moduleName,
+        string title,
+        string description,
+        int color,
+        object[]? fields = null,
+        string? overrideWebhookUrl = null,
+        CancellationToken ct = default)
+    {
+        var cfg = GetConfig();
+        var targetWebhook = !string.IsNullOrWhiteSpace(overrideWebhookUrl)
+            ? overrideWebhookUrl.Trim()
+            : cfg.DiscordWebhookUrl;
+
+        if (!IsValidDiscordWebhookUrl(targetWebhook))
+            return (false, "Aucun webhook Discord valide configuré (ni sur le module, ni dans les Paramètres globaux).");
+
+        var host = Environment.MachineName;
+        var payload = new
+        {
+            username = $"Linux-Monitor • {moduleName}",
+            embeds = new[]
+            {
+                new
+                {
+                    title,
+                    description,
+                    color,
+                    fields = fields ?? Array.Empty<object>(),
+                    footer = new { text = $"Linux-Monitor • {moduleName} ({host})" },
+                    timestamp = DateTimeOffset.UtcNow.ToString("O")
+                }
+            }
+        };
+
+        return await PostToDiscordAsync(targetWebhook, payload, ct);
+    }
+
     public async Task<(bool Ok, string Message)> SendNodeStatusEmbedAsync(
         string nodeName,
         string group,
