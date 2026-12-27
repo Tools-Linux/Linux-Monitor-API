@@ -42,6 +42,7 @@
   - **Rapport quotidien (Daily Digest)** planifiable avec sélection du **fuseau horaire IANA** (`Europe/Paris`, `America/Toronto`, `UTC`, etc.) + déclenchement manuel.
 - **Administration sécurisée** :
   - Détection et exécution de **`apt upgrade`** en direct.
+  - **Pare-feu UFW** : état, règles (ajout, modification, suppression) et activation. Un changement qui couperait SSH ou le panel est refusé tant qu'il n'est pas confirmé.
   - Détection `/var/run/reboot-required` et actions **`reboot` / `shutdown`** (protégées par mot de passe admin + confirmation + audit + embed Discord).
   - **Gestionnaire de modules Tools-Linux** (`SSH-Monitor` et `Linux-Monitor-Backup` : installation, mise à jour, configuration et suppression ; sauvegardes planifiées et restauration).
   - **Assistant de premier démarrage** (`/api/setup/*`) protégé par un code d'installation, strictement à usage unique, puis désactivé définitivement en `404`.
@@ -226,6 +227,16 @@ Environment=TRUSTED_PROXIES=192.168.1.10
 | `GET` | `/api/modules/backup-restore/export/{backupId}` | Téléchargement authentifié d'une archive de sauvegarde |
 | `POST` / `PUT` | `/api/modules/backup-restore/{install,update,uninstall,backup,restore,config}` | Gestion des sauvegardes, activation du minuteur automatique et restauration |
 | `POST` / `PUT` / `DELETE` | `/api/modules/ssh-monitor/*` | Install, update, uninstall, service control, config & whitelist IP |
+
+### Pare-feu UFW
+| Méthode | Route | Description |
+| --- | --- | --- |
+| `GET` | `/api/firewall` | État d'UFW, politiques par défaut et règles (lisibles aussi quand UFW est inactif) |
+| `POST` | `/api/firewall/rules` | Ajoute une règle entrante (`action`, `port`, `protocol`, `source`, `comment`, `first`) |
+| `PUT` / `DELETE` | `/api/firewall/rules/{id}` | Modifie ou supprime une règle. `409` si elle n'existe plus |
+| `POST` | `/api/firewall/enable` · `/disable` | Active ou désactive UFW |
+
+Si le changement risque de couper SSH ou le panel, l'API répond `409` avec `lockout: true`. Renvoyez la requête avec `acceptLockout: true` pour confirmer. Chaque changement est audité (catégorie `firewall`).
 
 ### Flux temps réel WebSockets
 | Route | Description |
