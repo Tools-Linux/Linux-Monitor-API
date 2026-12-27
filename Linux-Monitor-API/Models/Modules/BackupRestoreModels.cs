@@ -7,6 +7,8 @@ public class BackupRestoreConfig
     public string Destination { get; set; } = "/var/backups/linux-monitor";
     public int Retention { get; set; } = 7;
     public string Schedule { get; set; } = "daily";
+    public bool NotifyDiscord { get; set; }
+    public string DiscordWebhookUrl { get; set; } = "";
 }
 
 public class BackupArchiveInfo
@@ -31,6 +33,8 @@ public class BackupRestoreConfigRequest
     public string Destination { get; set; } = "";
     public int Retention { get; set; }
     public string Schedule { get; set; } = "";
+    public bool NotifyDiscord { get; set; }
+    public string? DiscordWebhookUrl { get; set; }
 }
 
 public class BackupRestoreRequest

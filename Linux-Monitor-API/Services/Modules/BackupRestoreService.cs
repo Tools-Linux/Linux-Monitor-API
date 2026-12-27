@@ -2,10 +2,13 @@ using System.Diagnostics;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Linux_Monitor_API.Models.Modules;
+using Linux_Monitor_API.Services.Alerts;
 
 namespace Linux_Monitor_API.Services.Modules;
 
-public sealed class BackupRestoreService(ILogger<BackupRestoreService> logger)
+public sealed class BackupRestoreService(
+    ILogger<BackupRestoreService> logger,
+    DiscordAlertService discord)
 {
     private const string Repository = "Tools-Linux/Linux-Monitor-Backup";
     private const string RepositoryUrl = "https://github.com/Tools-Linux/Linux-Monitor-Backup";
@@ -86,6 +89,7 @@ public sealed class BackupRestoreService(ILogger<BackupRestoreService> logger)
         {
             details.Config = JsonSerializer.Deserialize<BackupRestoreConfig>(
                 await File.ReadAllTextAsync(ConfigPath), JsonOptions) ?? new BackupRestoreConfig();
+            ApplyDiscordSettings(details.Config);
             var (listCode, listOutput, listError) = await RunCaptureAsync("list");
             if (listCode == 0)
                 details.Backups = JsonSerializer.Deserialize<List<BackupArchiveInfo>>(listOutput, JsonOptions) ?? [];
@@ -243,8 +247,18 @@ public sealed class BackupRestoreService(ILogger<BackupRestoreService> logger)
                 return (false, error, current);
             }
 
+            var webhook = (request.DiscordWebhookUrl ?? "").Trim();
+            if (!string.IsNullOrEmpty(webhook) && !DiscordAlertService.IsValidDiscordWebhookUrl(webhook))
+            {
+                FinishTask("failed", "URL de webhook Discord invalide.");
+                return (false, "URL de webhook Discord invalide.", current);
+            }
+
             var updated = JsonSerializer.Deserialize<BackupRestoreConfig>(output, JsonOptions) ?? request.ToConfig();
             updated.Enabled = request.Enabled;
+            updated.NotifyDiscord = request.NotifyDiscord;
+            updated.DiscordWebhookUrl = webhook;
+            SaveDiscordSettings(updated.NotifyDiscord, updated.DiscordWebhookUrl);
             if (!supportsEnabledConfig)
             {
                 await SetAutomaticTimerAsync(request.Enabled);
@@ -292,6 +306,9 @@ public sealed class BackupRestoreService(ILogger<BackupRestoreService> logger)
     {
         _ = Task.Run(async () =>
         {
+            var (notify, webhook) = ReadDiscordSettings();
+            var isBackup = action == "backup";
+            var archiveArg = !isBackup && args.Length > 0 ? args[0] : null;
             try
             {
                 var result = await RunCaptureAsync([action, .. args]);
@@ -299,15 +316,84 @@ public sealed class BackupRestoreService(ILogger<BackupRestoreService> logger)
                     throw new InvalidOperationException(result.Error);
                 if (!string.IsNullOrWhiteSpace(result.Output))
                     AppendLog(result.Output.Trim());
-                FinishTask("succeeded", action == "backup" ? "Sauvegarde terminée." : "Restauration terminée.");
+                FinishTask("succeeded", isBackup ? "Sauvegarde terminée." : "Restauration terminée.");
+
+                if (notify)
+                {
+                    await discord.SendModuleEmbedAsync(
+                        "Backup",
+                        isBackup ? "🟢 Sauvegarde créée avec succès" : "🟠 Restauration d'archive exécutée",
+                        isBackup
+                            ? $"Une nouvelle archive de sauvegarde a été créée sur **{Environment.MachineName}**."
+                            : $"L'archive `{archiveArg ?? "inconnue"}` a été restaurée sur **{Environment.MachineName}**.",
+                        isBackup ? 0x10B981 : 0xF59E0B,
+                        [
+                            new { name = "Opération", value = isBackup ? "Sauvegarde" : "Restauration", inline = true },
+                            new { name = "Statut", value = "Succès", inline = true }
+                        ],
+                        webhook);
+                }
             }
             catch (Exception ex)
             {
                 AppendLog($"[ERREUR] {ex.Message}");
                 logger.LogError(ex, "Linux-Monitor Backup task {Action} failed.", action);
                 FinishTask("failed", ex.Message);
+
+                if (notify)
+                {
+                    var errText = ex.Message.Length > 300 ? ex.Message[..300] : ex.Message;
+                    await discord.SendModuleEmbedAsync(
+                        "Backup",
+                        isBackup ? "🔴 Échec de la sauvegarde" : "🔴 Échec de la restauration",
+                        $"L'opération de {(isBackup ? "sauvegarde" : "restauration")} a échoué sur **{Environment.MachineName}**.",
+                        0xEF4444,
+                        [new { name = "Erreur", value = $"`{errText}`", inline = false }],
+                        webhook);
+                }
             }
         });
+    }
+
+    private static string GetDiscordSidecarPath()
+    {
+        var dataDir = Environment.GetEnvironmentVariable("DATA_DIR")
+                      ?? Path.Combine(AppContext.BaseDirectory, "data");
+        Directory.CreateDirectory(dataDir);
+        return Path.Combine(dataDir, "module-discord-backup.json");
+    }
+
+    private static (bool Notify, string Webhook) ReadDiscordSettings()
+    {
+        try
+        {
+            var path = GetDiscordSidecarPath();
+            if (!File.Exists(path)) return (false, "");
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            var notify = doc.RootElement.TryGetProperty("notifyDiscord", out var n) && n.ValueKind == JsonValueKind.True;
+            var url = doc.RootElement.TryGetProperty("discordWebhookUrl", out var w) && w.ValueKind == JsonValueKind.String ? w.GetString() ?? "" : "";
+            return (notify, url);
+        }
+        catch { return (false, ""); }
+    }
+
+    private static void ApplyDiscordSettings(BackupRestoreConfig cfg)
+    {
+        var (notify, webhook) = ReadDiscordSettings();
+        cfg.NotifyDiscord = notify;
+        cfg.DiscordWebhookUrl = webhook;
+    }
+
+    private static void SaveDiscordSettings(bool notify, string webhook)
+    {
+        var path = GetDiscordSidecarPath();
+        var tmp = path + ".tmp";
+        File.WriteAllText(tmp, JsonSerializer.Serialize(new { notifyDiscord = notify, discordWebhookUrl = webhook }));
+        if (OperatingSystem.IsLinux())
+        {
+            try { File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite); } catch { }
+        }
+        File.Move(tmp, path, overwrite: true);
     }
 
     private async Task RunLoggedAsync(string executable, string[] args)

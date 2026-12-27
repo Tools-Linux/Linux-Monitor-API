@@ -2,10 +2,13 @@ using System.Diagnostics;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Linux_Monitor_API.Models.Modules;
+using Linux_Monitor_API.Services.Alerts;
 
 namespace Linux_Monitor_API.Services.Modules;
 
-public sealed class UpdateSchedulerModuleService(ILogger<UpdateSchedulerModuleService> logger)
+public sealed class UpdateSchedulerModuleService(
+    ILogger<UpdateSchedulerModuleService> logger,
+    DiscordAlertService discord)
 {
     private const string Repository = "Tools-Linux/Linux-Monitor-System-Updates";
     private const string RepositoryUrl = "https://github.com/Tools-Linux/Linux-Monitor-System-Updates";
@@ -86,6 +89,7 @@ public sealed class UpdateSchedulerModuleService(ILogger<UpdateSchedulerModuleSe
         {
             details.Config = JsonSerializer.Deserialize<UpdateSchedulerConfig>(
                 await File.ReadAllTextAsync(ConfigPath), JsonOptions) ?? new UpdateSchedulerConfig();
+            ApplyDiscordSettings(details.Config);
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
         {
@@ -171,12 +175,18 @@ public sealed class UpdateSchedulerModuleService(ILogger<UpdateSchedulerModuleSe
         if (!TryStartTask("configure", "Enregistrement de la planification système..."))
             return (false, "Une opération est déjà en cours sur Linux-Monitor System Updates.", current);
 
+        var webhook = (request.DiscordWebhookUrl ?? "").Trim();
+        if (!string.IsNullOrEmpty(webhook) && !DiscordAlertService.IsValidDiscordWebhookUrl(webhook))
+            return (false, "URL de webhook Discord invalide.", current);
+
         var config = new UpdateSchedulerConfig
         {
             Enabled = request.Enabled,
             Schedule = request.Schedule,
             Time = request.Time,
-            RebootIfRequired = request.RebootIfRequired
+            RebootIfRequired = request.RebootIfRequired,
+            NotifyDiscord = request.NotifyDiscord,
+            DiscordWebhookUrl = webhook
         };
 
         try
@@ -196,6 +206,7 @@ public sealed class UpdateSchedulerModuleService(ILogger<UpdateSchedulerModuleSe
                 return (false, error, current);
             }
 
+            SaveDiscordSettings(config.NotifyDiscord, config.DiscordWebhookUrl);
             if (!string.IsNullOrWhiteSpace(output))
                 AppendLog(output.Trim());
             FinishTask("succeeded", "Planification des mises à jour enregistrée.");
@@ -238,6 +249,7 @@ public sealed class UpdateSchedulerModuleService(ILogger<UpdateSchedulerModuleSe
     {
         _ = Task.Run(async () =>
         {
+            var (notify, webhook) = ReadDiscordSettings();
             try
             {
                 var result = await RunCaptureCommandAsync(BinaryPath, [action, .. args]);
@@ -246,14 +258,82 @@ public sealed class UpdateSchedulerModuleService(ILogger<UpdateSchedulerModuleSe
                 if (!string.IsNullOrWhiteSpace(result.Output))
                     AppendLog(result.Output.Trim());
                 FinishTask("succeeded", "Mise à jour système terminée.");
+
+                if (notify && action == "run")
+                {
+                    var rebootReq = File.Exists("/var/run/reboot-required");
+                    await discord.SendModuleEmbedAsync(
+                        "System Updates",
+                        "🟢 Mise à jour système APT terminée",
+                        $"La mise à jour APT s'est terminée avec succès sur **{Environment.MachineName}**.",
+                        rebootReq ? 0xF59E0B : 0x10B981,
+                        [
+                            new { name = "Statut", value = "Succès", inline = true },
+                            new { name = "Redémarrage requis", value = rebootReq ? "Oui (`/var/run/reboot-required`)" : "Non", inline = true }
+                        ],
+                        webhook);
+                }
             }
             catch (Exception ex)
             {
                 AppendLog($"[ERREUR] {ex.Message}");
                 logger.LogError(ex, "Linux-Monitor System Updates task {Action} failed.", action);
                 FinishTask("failed", ex.Message);
+
+                if (notify && action == "run")
+                {
+                    var errText = ex.Message.Length > 300 ? ex.Message[..300] : ex.Message;
+                    await discord.SendModuleEmbedAsync(
+                        "System Updates",
+                        "🔴 Échec de la mise à jour système APT",
+                        $"La mise à jour APT a échoué sur **{Environment.MachineName}**.",
+                        0xEF4444,
+                        [new { name = "Erreur", value = $"`{errText}`", inline = false }],
+                        webhook);
+                }
             }
         });
+    }
+
+    private static string GetDiscordSidecarPath()
+    {
+        var dataDir = Environment.GetEnvironmentVariable("DATA_DIR")
+                      ?? Path.Combine(AppContext.BaseDirectory, "data");
+        Directory.CreateDirectory(dataDir);
+        return Path.Combine(dataDir, "module-discord-system-updates.json");
+    }
+
+    private static (bool Notify, string Webhook) ReadDiscordSettings()
+    {
+        try
+        {
+            var path = GetDiscordSidecarPath();
+            if (!File.Exists(path)) return (false, "");
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            var notify = doc.RootElement.TryGetProperty("notifyDiscord", out var n) && n.ValueKind == JsonValueKind.True;
+            var url = doc.RootElement.TryGetProperty("discordWebhookUrl", out var w) && w.ValueKind == JsonValueKind.String ? w.GetString() ?? "" : "";
+            return (notify, url);
+        }
+        catch { return (false, ""); }
+    }
+
+    private static void ApplyDiscordSettings(UpdateSchedulerConfig cfg)
+    {
+        var (notify, webhook) = ReadDiscordSettings();
+        cfg.NotifyDiscord = notify;
+        cfg.DiscordWebhookUrl = webhook;
+    }
+
+    private static void SaveDiscordSettings(bool notify, string webhook)
+    {
+        var path = GetDiscordSidecarPath();
+        var tmp = path + ".tmp";
+        File.WriteAllText(tmp, JsonSerializer.Serialize(new { notifyDiscord = notify, discordWebhookUrl = webhook }));
+        if (OperatingSystem.IsLinux())
+        {
+            try { File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite); } catch { }
+        }
+        File.Move(tmp, path, overwrite: true);
     }
 
     private async Task RunLoggedAsync(string executable, string[] args)

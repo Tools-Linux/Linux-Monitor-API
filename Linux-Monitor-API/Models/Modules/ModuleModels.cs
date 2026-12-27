@@ -71,6 +71,8 @@ public class UpdateSchedulerConfig
     public string Schedule { get; set; } = "daily";
     public string Time { get; set; } = "03:00";
     public bool RebootIfRequired { get; set; } = true;
+    public bool NotifyDiscord { get; set; }
+    public string DiscordWebhookUrl { get; set; } = "";
 }
 
 public class UpdateSchedulerDetails
@@ -86,4 +88,6 @@ public class UpdateSchedulerConfigRequest
     public string Schedule { get; set; } = "";
     public string Time { get; set; } = "";
     public bool RebootIfRequired { get; set; }
+    public bool NotifyDiscord { get; set; }
+    public string? DiscordWebhookUrl { get; set; }
 }

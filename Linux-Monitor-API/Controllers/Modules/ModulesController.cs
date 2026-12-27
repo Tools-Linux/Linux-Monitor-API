@@ -88,7 +88,7 @@ public class ModulesController : ControllerBase
     [HttpPut("speedtest/config")]
     public IActionResult UpdateSpeedtestConfig([FromBody] SpeedtestConfig req)
     {
-        var (ok, message, config) = _speedtest.UpdateConfig(req.ScheduleEnabled, req.IntervalHours);
+        var (ok, message, config) = _speedtest.UpdateConfig(req);
         LogSpeedtestAction("speedtest_config", message, ok);
         return ok ? Ok(new { ok = true, message, config }) : BadRequest(new { ok = false, message, config });
     }

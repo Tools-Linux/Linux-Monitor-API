@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Linux_Monitor_API.Models.Modules;
+using Linux_Monitor_API.Services.Alerts;
 
 namespace Linux_Monitor_API.Services.Modules;
 
@@ -22,6 +23,10 @@ public class SpeedtestConfig
     public bool ScheduleEnabled { get; set; }
     /// <summary>Intervalle en heures : 6, 12 ou 24.</summary>
     public int IntervalHours { get; set; } = 24;
+    public bool NotifyDiscord { get; set; }
+    public bool NotifyOnlyIfSlow { get; set; }
+    public double MinDownloadMbps { get; set; } = 50;
+    public string DiscordWebhookUrl { get; set; } = "";
     public string? LastRunAt { get; set; }
 }
 
@@ -55,6 +60,7 @@ public class SpeedtestModuleService : BackgroundService
         PropertyNameCaseInsensitive = true
     };
 
+    private readonly DiscordAlertService _discord;
     private readonly HttpClient _githubHttp;
     private readonly HttpClient _speedHttp;
     private readonly string _markerPath;
@@ -72,8 +78,9 @@ public class SpeedtestModuleService : BackgroundService
     private string? _lastError;
     private (string? Tag, string Url, DateTimeOffset CheckedAt)? _latestCache;
 
-    public SpeedtestModuleService()
+    public SpeedtestModuleService(DiscordAlertService discord)
     {
+        _discord = discord;
         _githubHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
         _githubHttp.DefaultRequestHeaders.UserAgent.ParseAdd("Linux-Monitor-API");
         _githubHttp.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
@@ -149,6 +156,10 @@ public class SpeedtestModuleService : BackgroundService
                 {
                     ScheduleEnabled = _config.ScheduleEnabled,
                     IntervalHours = _config.IntervalHours,
+                    NotifyDiscord = _config.NotifyDiscord,
+                    NotifyOnlyIfSlow = _config.NotifyOnlyIfSlow,
+                    MinDownloadMbps = _config.MinDownloadMbps,
+                    DiscordWebhookUrl = _config.DiscordWebhookUrl,
                     LastRunAt = _config.LastRunAt
                 },
                 TestRunning = _testRunning,
@@ -235,22 +246,33 @@ public class SpeedtestModuleService : BackgroundService
         }
     }
 
-    public (bool Ok, string Message, SpeedtestConfig Config) UpdateConfig(bool scheduleEnabled, int intervalHours)
+    public (bool Ok, string Message, SpeedtestConfig Config) UpdateConfig(SpeedtestConfig req)
     {
-        var validInterval = intervalHours is 6 or 12 or 24 ? intervalHours : 24;
+        var validInterval = req.IntervalHours is 6 or 12 or 24 ? req.IntervalHours : 24;
+        var webhook = (req.DiscordWebhookUrl ?? "").Trim();
+        if (!string.IsNullOrEmpty(webhook) && !DiscordAlertService.IsValidDiscordWebhookUrl(webhook))
+            return (false, "URL de webhook Discord invalide.", _config);
+
+        var minDl = Math.Clamp(req.MinDownloadMbps, 1, 100_000);
         lock (_lock)
         {
-            _config.ScheduleEnabled = scheduleEnabled;
+            _config.ScheduleEnabled = req.ScheduleEnabled;
             _config.IntervalHours = validInterval;
+            _config.NotifyDiscord = req.NotifyDiscord;
+            _config.NotifyOnlyIfSlow = req.NotifyOnlyIfSlow;
+            _config.MinDownloadMbps = minDl;
+            _config.DiscordWebhookUrl = webhook;
             SaveConfigLocked();
             return (true,
-                scheduleEnabled
-                    ? $"Planification activée (toutes les {validInterval}h)."
-                    : "Planification automatique désactivée.",
+                "Configuration Speedtest enregistrée.",
                 new SpeedtestConfig
                 {
                     ScheduleEnabled = _config.ScheduleEnabled,
                     IntervalHours = _config.IntervalHours,
+                    NotifyDiscord = _config.NotifyDiscord,
+                    NotifyOnlyIfSlow = _config.NotifyOnlyIfSlow,
+                    MinDownloadMbps = _config.MinDownloadMbps,
+                    DiscordWebhookUrl = _config.DiscordWebhookUrl,
                     LastRunAt = _config.LastRunAt
                 });
         }
@@ -381,22 +403,65 @@ public class SpeedtestModuleService : BackgroundService
                     Trigger = trigger
                 };
 
+                bool notify, onlySlow;
+                double minDl;
+                string webhook;
                 lock (_lock)
                 {
                     _history.Add(sample);
                     if (_history.Count > MaxHistory)
                         _history = _history.TakeLast(MaxHistory).ToList();
                     _config.LastRunAt = sample.Timestamp;
+                    notify = _config.NotifyDiscord;
+                    onlySlow = _config.NotifyOnlyIfSlow;
+                    minDl = _config.MinDownloadMbps;
+                    webhook = _config.DiscordWebhookUrl;
                     SaveHistoryLocked();
                     SaveConfigLocked();
+                }
+
+                var isSlow = sample.DownloadMbps < minDl;
+                if (notify && (!onlySlow || isSlow))
+                {
+                    await _discord.SendModuleEmbedAsync(
+                        "Speedtest",
+                        isSlow
+                            ? $"⚠️ Débit Internet faible détecté — {sample.DownloadMbps:F1} Mbps"
+                            : $"📊 Résultat Speedtest — {sample.DownloadMbps:F1} Mbps ↓ / {sample.UploadMbps:F1} Mbps ↑",
+                        isSlow
+                            ? $"Le débit descendant sur **{Environment.MachineName}** est passé sous le seuil de `{minDl:F0} Mbps`."
+                            : $"Test de débit ({(trigger == "scheduled" ? "planifié" : "manuel")}) terminé sur **{Environment.MachineName}**.",
+                        isSlow ? 0xEF4444 : 0x10B981,
+                        [
+                            new { name = "Download", value = $"**{sample.DownloadMbps:F1} Mbps**", inline = true },
+                            new { name = "Upload", value = $"**{sample.UploadMbps:F1} Mbps**", inline = true },
+                            new { name = "Ping / Jitter", value = $"`{sample.PingMs:F1} ms` / `{sample.JitterMs:F1} ms`", inline = true }
+                        ],
+                        webhook,
+                        ct);
                 }
             }
         }
         catch (Exception ex)
         {
+            bool notify;
+            string webhook;
             lock (_lock)
             {
                 _lastError = ex.Message.Length > 180 ? ex.Message[..180] : ex.Message;
+                notify = _config.NotifyDiscord;
+                webhook = _config.DiscordWebhookUrl;
+            }
+            if (notify)
+            {
+                await _discord.SendModuleEmbedAsync(
+                    "Speedtest",
+                    "🔴 Échec du Speedtest",
+                    $"Le test de débit a échoué sur **{Environment.MachineName}**.",
+                    0xEF4444,
+                    [new { name = "Erreur", value = $"`{_lastError}`", inline = false }],
+                    webhook,
+                    ct);
             }
         }
         finally
