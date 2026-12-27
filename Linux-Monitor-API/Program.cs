@@ -87,6 +87,7 @@ builder.Services.AddSingleton<ProcessesServices>();
 builder.Services.AddSingleton<ModulesService>();
 builder.Services.AddSingleton<BackupRestoreService>();
 builder.Services.AddSingleton<UpdateSchedulerModuleService>();
+builder.Services.AddSingleton<DockerMonitorService>();
 builder.Services.AddSingleton<VersionService>();
 builder.Services.AddSingleton<SelfUpdateService>();
 builder.Services.AddSingleton<AuthService>();

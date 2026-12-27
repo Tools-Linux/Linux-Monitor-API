@@ -15,17 +15,20 @@ public class ModulesController : ControllerBase
     private readonly AuthService _auth;
     private readonly BackupRestoreService _backupRestore;
     private readonly UpdateSchedulerModuleService _systemUpdates;
+    private readonly DockerMonitorService _dockerMonitor;
 
     public ModulesController(
         ModulesService modules,
         BackupRestoreService backupRestore,
         UpdateSchedulerModuleService systemUpdates,
+        DockerMonitorService dockerMonitor,
         AuditService audit,
         AuthService auth)
     {
         _modules = modules;
         _backupRestore = backupRestore;
         _systemUpdates = systemUpdates;
+        _dockerMonitor = dockerMonitor;
         _audit = audit;
         _auth = auth;
     }
@@ -36,7 +39,62 @@ public class ModulesController : ControllerBase
         var modules = await _modules.GetModulesAsync(force);
         modules.Add(await _backupRestore.GetSummaryAsync(force));
         modules.Add(await _systemUpdates.GetSummaryAsync(force));
+        modules.Add(await _dockerMonitor.GetSummaryAsync(force));
         return Ok(new { modules });
+    }
+
+    [HttpGet("docker-monitor")]
+    public async Task<IActionResult> GetDockerMonitor([FromQuery] bool force = false)
+    {
+        return Ok(await _dockerMonitor.GetDetailsAsync(force));
+    }
+
+    [HttpPost("docker-monitor/install")]
+    public IActionResult InstallDockerMonitor()
+    {
+        var (ok, message) = _dockerMonitor.TriggerInstallOrUpdate(update: false);
+        LogDockerAction("module_install", message, ok);
+        return ok ? Ok(new { ok = true, message }) : BadRequest(new { ok = false, message });
+    }
+
+    [HttpPost("docker-monitor/update")]
+    public IActionResult UpdateDockerMonitor()
+    {
+        var (ok, message) = _dockerMonitor.TriggerInstallOrUpdate(update: true);
+        LogDockerAction("module_update", message, ok);
+        return ok ? Ok(new { ok = true, message }) : BadRequest(new { ok = false, message });
+    }
+
+    [HttpPost("docker-monitor/uninstall")]
+    public IActionResult UninstallDockerMonitor()
+    {
+        var (ok, message) = _dockerMonitor.TriggerUninstall();
+        LogDockerAction("module_uninstall", message, ok);
+        return ok ? Ok(new { ok = true, message }) : BadRequest(new { ok = false, message });
+    }
+
+    [HttpPost("docker-monitor/containers/{id}/{action}")]
+    public async Task<IActionResult> ControlDockerContainer(string id, string action)
+    {
+        var (ok, message) = await _dockerMonitor.ControlContainerAsync(id, action);
+        LogDockerAction($"docker_{action}", message, ok);
+        return ok ? Ok(new { ok = true, message }) : BadRequest(new { ok = false, message });
+    }
+
+    [HttpGet("docker-monitor/containers/{id}/logs")]
+    public async Task<IActionResult> GetDockerContainerLogs(string id, [FromQuery] int tail = 150)
+    {
+        var (ok, logs, error) = await _dockerMonitor.GetContainerLogsAsync(id, tail);
+        return ok
+            ? Ok(new { ok = true, logs })
+            : BadRequest(new { ok = false, logs, message = error ?? "Impossible de lire les logs." });
+    }
+
+    private void LogDockerAction(string action, string message, bool ok)
+    {
+        _audit.Log("modules", ok ? "info" : "warn", action,
+            AuditService.GetActor(HttpContext, _auth), AuditService.GetClientIp(HttpContext),
+            $"Linux-Monitor Docker : {message}", ok);
     }
 
     [HttpGet("system-updates")]
