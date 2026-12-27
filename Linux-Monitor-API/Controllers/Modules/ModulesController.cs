@@ -16,12 +16,14 @@ public class ModulesController : ControllerBase
     private readonly BackupRestoreService _backupRestore;
     private readonly UpdateSchedulerModuleService _systemUpdates;
     private readonly DockerMonitorService _dockerMonitor;
+    private readonly SpeedtestModuleService _speedtest;
 
     public ModulesController(
         ModulesService modules,
         BackupRestoreService backupRestore,
         UpdateSchedulerModuleService systemUpdates,
         DockerMonitorService dockerMonitor,
+        SpeedtestModuleService speedtest,
         AuditService audit,
         AuthService auth)
     {
@@ -29,6 +31,7 @@ public class ModulesController : ControllerBase
         _backupRestore = backupRestore;
         _systemUpdates = systemUpdates;
         _dockerMonitor = dockerMonitor;
+        _speedtest = speedtest;
         _audit = audit;
         _auth = auth;
     }
@@ -40,7 +43,61 @@ public class ModulesController : ControllerBase
         modules.Add(await _backupRestore.GetSummaryAsync(force));
         modules.Add(await _systemUpdates.GetSummaryAsync(force));
         modules.Add(await _dockerMonitor.GetSummaryAsync(force));
+        modules.Add(await _speedtest.GetSummaryAsync(force));
         return Ok(new { modules });
+    }
+
+    [HttpGet("speedtest")]
+    public async Task<IActionResult> GetSpeedtest([FromQuery] bool force = false)
+    {
+        return Ok(await _speedtest.GetDetailsAsync(force));
+    }
+
+    [HttpPost("speedtest/install")]
+    public IActionResult InstallSpeedtest()
+    {
+        var (ok, message) = _speedtest.TriggerInstallOrUpdate(update: false);
+        LogSpeedtestAction("module_install", message, ok);
+        return ok ? Ok(new { ok = true, message }) : BadRequest(new { ok = false, message });
+    }
+
+    [HttpPost("speedtest/update")]
+    public IActionResult UpdateSpeedtest()
+    {
+        var (ok, message) = _speedtest.TriggerInstallOrUpdate(update: true);
+        LogSpeedtestAction("module_update", message, ok);
+        return ok ? Ok(new { ok = true, message }) : BadRequest(new { ok = false, message });
+    }
+
+    [HttpPost("speedtest/uninstall")]
+    public IActionResult UninstallSpeedtest()
+    {
+        var (ok, message) = _speedtest.TriggerUninstall();
+        LogSpeedtestAction("module_uninstall", message, ok);
+        return ok ? Ok(new { ok = true, message }) : BadRequest(new { ok = false, message });
+    }
+
+    [HttpPost("speedtest/run")]
+    public IActionResult RunSpeedtest()
+    {
+        var (ok, message) = _speedtest.TriggerRun("manual");
+        LogSpeedtestAction("speedtest_run", message, ok);
+        return ok ? Ok(new { ok = true, message }) : BadRequest(new { ok = false, message });
+    }
+
+    [HttpPut("speedtest/config")]
+    public IActionResult UpdateSpeedtestConfig([FromBody] SpeedtestConfig req)
+    {
+        var (ok, message, config) = _speedtest.UpdateConfig(req.ScheduleEnabled, req.IntervalHours);
+        LogSpeedtestAction("speedtest_config", message, ok);
+        return ok ? Ok(new { ok = true, message, config }) : BadRequest(new { ok = false, message, config });
+    }
+
+    private void LogSpeedtestAction(string action, string message, bool ok)
+    {
+        _audit.Log("modules", ok ? "info" : "warn", action,
+            AuditService.GetActor(HttpContext, _auth), AuditService.GetClientIp(HttpContext),
+            $"Linux-Monitor Speedtest : {message}", ok);
     }
 
     [HttpGet("docker-monitor")]
