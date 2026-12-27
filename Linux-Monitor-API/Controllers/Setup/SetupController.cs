@@ -37,6 +37,7 @@ public class SetupCompleteRequest
     public SetupAuthPayload? Auth { get; set; }
     public SetupDiscordPayload? Discord { get; set; }
     public bool InstallSshMonitor { get; set; }
+    public List<string>? InstallModules { get; set; }
 }
 
 public class SetupUnlockForm
@@ -62,6 +63,8 @@ public class SetupController : ControllerBase
     private readonly AuthService _auth;
     private readonly DiscordAlertService _alerts;
     private readonly ModulesService _modules;
+    private readonly BackupRestoreService _backupRestore;
+    private readonly UpdateSchedulerModuleService _systemUpdates;
     private readonly InformationServices _info;
     private readonly AuditService _audit;
     private readonly VersionService _version;
@@ -72,6 +75,8 @@ public class SetupController : ControllerBase
         AuthService auth,
         DiscordAlertService alerts,
         ModulesService modules,
+        BackupRestoreService backupRestore,
+        UpdateSchedulerModuleService systemUpdates,
         InformationServices info,
         AuditService audit,
         VersionService version)
@@ -81,6 +86,8 @@ public class SetupController : ControllerBase
         _auth = auth;
         _alerts = alerts;
         _modules = modules;
+        _backupRestore = backupRestore;
+        _systemUpdates = systemUpdates;
         _info = info;
         _audit = audit;
         _version = version;
@@ -101,8 +108,40 @@ public class SetupController : ControllerBase
         if (!_setupCode.IsUnlocked(HttpContext))
             return Ok(new { completed = false });
 
-        var sshInstalled = System.IO.File.Exists("/opt/ssh-monitor/SSHMonitor") ||
-                           System.IO.File.Exists("/opt/ssh-monitor/config.json");
+        var sshSummary = await _modules.GetSshMonitorSummaryAsync(forceRefresh: false);
+        var backupSummary = await _backupRestore.GetSummaryAsync(forceRefresh: false);
+        var updatesSummary = await _systemUpdates.GetSummaryAsync(forceRefresh: false);
+
+        var availableModules = new[]
+        {
+            new
+            {
+                id = sshSummary.Id,
+                name = sshSummary.Name,
+                description = sshSummary.Description,
+                category = sshSummary.Category,
+                repo = sshSummary.Repo,
+                installed = sshSummary.Installed
+            },
+            new
+            {
+                id = backupSummary.Id,
+                name = backupSummary.Name,
+                description = backupSummary.Description,
+                category = backupSummary.Category,
+                repo = backupSummary.Repo,
+                installed = backupSummary.Installed
+            },
+            new
+            {
+                id = updatesSummary.Id,
+                name = updatesSummary.Name,
+                description = updatesSummary.Description,
+                category = updatesSummary.Category,
+                repo = updatesSummary.Repo,
+                installed = updatesSummary.Installed
+            }
+        };
 
         string hostname = Environment.MachineName;
         string os = "";
@@ -123,7 +162,8 @@ public class SetupController : ControllerBase
             os,
             kernel,
             apiVersion = _version.ApiVersion,
-            sshMonitorInstalled = sshInstalled
+            sshMonitorInstalled = sshSummary.Installed,
+            modules = availableModules
         });
     }
 
@@ -266,24 +306,57 @@ public class SetupController : ControllerBase
                 return BadRequest(new { ok = false, message = alertMsg });
         }
 
-        // 4. Installation optionnelle du module SSH-Monitor
-        string? moduleMsg = null;
+        // 4. Installation optionnelle des modules sélectionnés (SSH-Monitor, Backup, System Updates)
+        var requestedModules = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (req.InstallSshMonitor)
+            requestedModules.Add("ssh-monitor");
+        if (req.InstallModules != null)
         {
-            var alreadyInstalled = System.IO.File.Exists("/opt/ssh-monitor/SSHMonitor") ||
-                                   System.IO.File.Exists("/opt/ssh-monitor/config.json");
-            if (!alreadyInstalled)
+            foreach (var rawId in req.InstallModules)
             {
-                var (_, msg) = _modules.TriggerInstallOrUpdate(isUpdate: false);
-                moduleMsg = msg;
+                var id = (rawId ?? "").Trim().ToLowerInvariant();
+                if (!string.IsNullOrEmpty(id))
+                    requestedModules.Add(id);
             }
         }
+
+        var moduleMessages = new List<string>();
+        var startedModules = new List<string>();
+
+        if (requestedModules.Contains("ssh-monitor"))
+        {
+            var sshInstalled = System.IO.File.Exists("/opt/ssh-monitor/SSHMonitor") ||
+                               System.IO.File.Exists("/opt/ssh-monitor/config.json");
+            if (!sshInstalled)
+            {
+                var (ok, msg) = _modules.TriggerInstallOrUpdate(isUpdate: false);
+                if (ok) startedModules.Add("ssh-monitor");
+                moduleMessages.Add($"SSH-Monitor : {msg}");
+            }
+        }
+
+        if (requestedModules.Contains("backup-restore"))
+        {
+            var (ok, msg) = _backupRestore.TriggerInstallOrUpdate(update: false);
+            if (ok) startedModules.Add("backup-restore");
+            moduleMessages.Add($"Backup : {msg}");
+        }
+
+        if (requestedModules.Contains("system-updates"))
+        {
+            var (ok, msg) = _systemUpdates.TriggerInstallOrUpdate(update: false);
+            if (ok) startedModules.Add("system-updates");
+            moduleMessages.Add($"System Updates : {msg}");
+        }
+
+        var moduleMsg = moduleMessages.Count > 0 ? string.Join(" | ", moduleMessages) : null;
 
         _setup.MarkCompleted(skipped: false);
 
         var actor = _auth.IsEnabled ? _auth.Username : "setup-wizard";
+        var modulesAudit = startedModules.Count > 0 ? string.Join(",", startedModules) : "aucun";
         _audit.Log("system", "info", "setup_completed", actor, ip,
-            $"Configuration initiale terminée et verrouillée (auth={_auth.IsEnabled}, discord={req.Discord?.Enabled ?? false}, commandes_sensibles={req.Discord?.SensitiveCommandsEnabled ?? true}, digest={req.Discord?.DailyDigestEnabled ?? false}, ssh_monitor={req.InstallSshMonitor}).",
+            $"Configuration initiale terminée et verrouillée (auth={_auth.IsEnabled}, discord={req.Discord?.Enabled ?? false}, commandes_sensibles={req.Discord?.SensitiveCommandsEnabled ?? true}, digest={req.Discord?.DailyDigestEnabled ?? false}, modules={modulesAudit}).",
             success: true);
 
         return Ok(new
