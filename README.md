@@ -1,8 +1,8 @@
 # Linux-Monitor API
 
-> **API ASP.NET Core (.NET 8) légère, temps réel et durcie pour superviser et administrer des serveurs Linux (REST + WebSockets + SQLite).**
+> **API ASP.NET Core (.NET 11) légère, temps réel et durcie pour superviser et administrer des serveurs Linux (REST + WebSockets + SQLite).**
 
-![.NET 8](https://img.shields.io/badge/.NET-8.0-512BD4?logo=dotnet&logoColor=white)
+![.NET 11](https://img.shields.io/badge/.NET-11.0-512BD4?logo=dotnet&logoColor=white)
 ![SQLite](https://img.shields.io/badge/Database-SQLite%20WAL-003B57?logo=sqlite&logoColor=white)
 ![Linux](https://img.shields.io/badge/OS-Linux%20(x64%20%7C%20ARM64)-FCC624?logo=linux&logoColor=black)
 ![Security](https://img.shields.io/badge/Security-PBKDF2%20%2B%20HMAC%20%2B%20Audit-10B981)
@@ -52,7 +52,9 @@
 ## Compatibilité OS
 
 - **Support complet (100 %)** : Debian 11/12/13, Ubuntu 20.04/22.04/24.04+, Proxmox VE, Raspberry Pi OS (64-bit) — architectures **x86_64** et **ARM64**.
-- **Support partiel** : Fedora / Rocky / AlmaLinux / RHEL (`dnf`), Arch Linux, conteneurs Docker/LXC (sans `systemd` ni `apt`, les replis natifs `/proc` prennent le relais). Les distributions sans gestionnaire `apt` ou `dnf` doivent fournir `git`, `curl`, `jq`, Node.js 18+ et le SDK .NET 8.
+- **Support partiel** : Fedora / Rocky / AlmaLinux / RHEL (`dnf`), Arch Linux, conteneurs Docker/LXC (sans `systemd` ni `apt`, les replis natifs `/proc` prennent le relais). Les distributions sans gestionnaire `apt` ou `dnf` doivent fournir `git`, `curl`, `jq`, Node.js 18+ et le SDK .NET 11.
+- **Processeur** : .NET 11 exige un CPU **x86-64-v2** (SSE4.2, POPCNT) ou ARM64. Sur une VM Proxmox, choisissez le type de CPU `x86-64-v2-AES` ou `host` : `kvm64` ne convient pas.
+- **Versions prises en charge par Microsoft pour .NET 11** : Debian 13, Ubuntu 22.04/24.04/26.04. Debian 11/12 et Ubuntu 20.04 restent utilisables techniquement, sans support officiel de Microsoft.
 
 ---
 

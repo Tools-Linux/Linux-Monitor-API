@@ -152,8 +152,8 @@ foreach (var entry in trustedProxies)
 {
     if (System.Net.IPAddress.TryParse(entry, out var proxyIp))
         forwardedHeaders.KnownProxies.Add(proxyIp);
-    else if (IPNetwork.TryParse(entry, out var proxyNetwork))
-        forwardedHeaders.KnownNetworks.Add(proxyNetwork);
+    else if (System.Net.IPNetwork.TryParse(entry, out var proxyNetwork))
+        forwardedHeaders.KnownIPNetworks.Add(proxyNetwork);
     else
         Console.Error.WriteLine($"TRUSTED_PROXIES : entrée ignorée, IP ou réseau CIDR attendu : {entry}");
 }

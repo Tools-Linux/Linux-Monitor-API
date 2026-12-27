@@ -329,7 +329,7 @@ show_versions() {
   echo ""
   echo -e "${BOLD}=== Versions Linux-Monitor ===${NC}"
   echo -e "  Canal           : ${CYAN}${CHANNEL}${NC}"
-  echo -e "  API (.NET 8)    : installée ${CYAN}${cur_api}${NC} | disponible ${GREEN}${latest_api:-indisponible}${NC}"
+  echo -e "  API (.NET 11)   : installée ${CYAN}${cur_api}${NC} | disponible ${GREEN}${latest_api:-indisponible}${NC}"
   echo -e "  Panel Dashboard : installé ${CYAN}${cur_dash}${NC} | disponible ${GREEN}${latest_dash:-indisponible}${NC}"
   if [[ -n "$latest_api" && "$cur_api" != "non installée" && "$cur_api" != "$latest_api" ]]; then
     echo -e "  ${YELLOW}→ Mise à jour API disponible : ${cur_api} → ${latest_api}${NC}"
@@ -465,9 +465,60 @@ if [[ "$ACTION" == "remove" ]]; then
 fi
 
 # ------------------------------------------------------------------------------
-# Installation des dépendances système (git, curl, jq, Node.js 26, .NET 8 SDK)
+# Installation des dépendances système (git, curl, jq, Node.js 26, .NET 11 SDK)
 # ------------------------------------------------------------------------------
+has_dotnet_sdk() {
+  command -v dotnet >/dev/null 2>&1 && dotnet --list-sdks 2>/dev/null | grep '^11\.' >/dev/null
+}
+
+# .NET 11 refuse de démarrer sur un CPU x86_64 antérieur à x86-64-v2 (cas des VM Proxmox en type « kvm64 »)
+check_cpu() {
+  [[ "$(uname -m)" == "x86_64" ]] || return 0
+  local flag
+  for flag in cx16 popcnt pni ssse3 sse4_1 sse4_2; do
+    grep -m1 '^flags' /proc/cpuinfo | grep -w "$flag" >/dev/null || {
+      echo "CPU incompatible avec .NET 11 : instruction ${flag} absente (x86-64-v2 requis). Sur une VM Proxmox, choisissez le type de CPU « x86-64-v2-AES » ou « host »." >&2
+      return 1
+    }
+  done
+}
+
+install_dotnet_sdk() {
+  if has_dotnet_sdk; then return 0; fi
+
+  if command -v apt-get >/dev/null 2>&1; then
+    if apt-cache show dotnet-sdk-11.0 >/dev/null 2>&1; then
+      apt-get install -y -qq dotnet-sdk-11.0 || true
+    fi
+  else
+    dnf install -y dotnet-sdk-11.0 || true
+  fi
+  hash -r
+  if has_dotnet_sdk; then return 0; fi
+
+  # Paquet absent des dépôts : script officiel Microsoft, qui n'installe pas libicu (requis par .NET)
+  if command -v apt-get >/dev/null 2>&1; then
+    local icu_package
+    icu_package="$(apt-cache search --names-only '^libicu[0-9]+$' | awk '{print $1}' | sort -V | tail -n 1)"
+    if [[ -n "$icu_package" ]]; then apt-get install -y -qq "$icu_package"; fi
+  else
+    dnf install -y libicu
+  fi
+
+  local dotnet_installer
+  dotnet_installer="$(mktemp)"
+  curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$dotnet_installer"
+  bash "$dotnet_installer" --channel 11.0 --install-dir /usr/share/dotnet
+  ln -sf /usr/share/dotnet/dotnet /usr/local/bin/dotnet
+  rm -f "$dotnet_installer"
+  hash -r
+
+  has_dotnet_sdk || { echo "Le SDK .NET 11 n'a pas pu être installé." >&2; return 1; }
+}
+
 install_packages() {
+  check_cpu || return 1
+
   if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
@@ -478,23 +529,15 @@ install_packages() {
       apt-get install -y -qq nodejs
     fi
 
-    if ! command -v dotnet >/dev/null 2>&1 || ! dotnet --list-sdks | grep -q '^8\.'; then
-      if apt-cache show dotnet-sdk-8.0 >/dev/null 2>&1; then
-        apt-get install -y -qq dotnet-sdk-8.0
-      else
-        dotnet_installer="$(mktemp)"
-        curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$dotnet_installer"
-        bash "$dotnet_installer" --channel 8.0 --install-dir /usr/share/dotnet
-        ln -sf /usr/share/dotnet/dotnet /usr/local/bin/dotnet
-        rm -f "$dotnet_installer"
-      fi
-    fi
+    install_dotnet_sdk
   elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y git curl jq nodejs npm dotnet-sdk-8.0
+    dnf install -y git curl jq nodejs npm
+    install_dotnet_sdk
   else
     for cmd in git curl jq node npm dotnet; do
       command -v "$cmd" >/dev/null 2>&1 || { echo "Outil requis introuvable : $cmd" >&2; return 1; }
     done
+    has_dotnet_sdk || { echo "SDK .NET 11 requis." >&2; return 1; }
   fi
 }
 
@@ -533,7 +576,7 @@ build_dashboard() {
 build_api() {
   dotnet publish "$INSTALL_DIR/src/api/Linux-Monitor-API/Linux-Monitor-API.csproj" \
     -c Release \
-    -o "$INSTALL_DIR/publish"
+    -o "$INSTALL_DIR/publish" || return 1
 
   rm -rf "$INSTALL_DIR/publish/wwwroot"
   cp -r "$INSTALL_DIR/src/dashboard/dist" "$INSTALL_DIR/publish/wwwroot"
@@ -700,7 +743,7 @@ log "Journal détaillé : ${DIM}${LOG_FILE}${NC}"
 echo ""
 
 # Étape 1 : Dépendances système
-run_step 1 "Vérification et installation des dépendances (Node.js 26, .NET 8, git, jq)" install_packages
+run_step 1 "Vérification et installation des dépendances (Node.js 26, .NET 11, git, jq)" install_packages
 
 # Étape 2 : Résolution des releases GitHub
 LATEST_API_TAG="$(get_release_tag "$API_REPO_SLUG")"
@@ -769,7 +812,7 @@ fi
 run_step 4 "Compilation du Dashboard ${DASHBOARD_VERSION} (npm & Vite)" build_dashboard
 
 # Étape 5 : Compilation API
-run_step 5 "Compilation et publication de l'API .NET 8 (${API_VERSION})" build_api
+run_step 5 "Compilation et publication de l'API .NET 11 (${API_VERSION})" build_api
 
 # Étape 6 : Service systemd + CLI
 run_step 6 "Configuration du service systemd et de la CLI linux-monitor" configure_service
