@@ -220,6 +220,8 @@ WHERE ts >= $since;";
 
     public static string GetActor(HttpContext context, AuthService auth)
     {
+        var current = auth.GetCurrentUser(context);
+        if (current != null) return current.Username;
         return auth.IsEnabled ? auth.Username : "panel (sans auth)";
     }
 

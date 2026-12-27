@@ -330,7 +330,21 @@ app.Use(async (context, next) =>
         }
     }
     
-    var isMasterAuthenticated = (hasPassword && auth.ValidateRequest(context)) || (!hasPassword && setupUnlocked);
+    var currentPanelUser = hasPassword ? auth.GetCurrentUser(context) : null;
+    if (isProtectedRoute && currentPanelUser != null)
+    {
+        var (allowed, denyReason) = AuthService.CheckRoutePermission(currentPanelUser.Role, context.Request.Method, path);
+        if (!allowed)
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            context.Response.ContentType = "application/json";
+            var safeMsg = System.Text.Json.JsonSerializer.Serialize(denyReason ?? "Accès refusé pour votre grade.");
+            await context.Response.WriteAsync($"{{\"ok\":false,\"message\":{safeMsg}}}");
+            return;
+        }
+    }
+
+    var isMasterAuthenticated = (hasPassword && currentPanelUser != null) || (!hasPassword && setupUnlocked);
     if (isMasterAuthenticated)
     {
         var proxyNodes = context.RequestServices.GetRequiredService<NodesService>();
