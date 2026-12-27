@@ -61,6 +61,12 @@ public class NodePublicSummary
     public string? Hostname { get; set; }
     public string? Os { get; set; }
     public string? ApiVersion { get; set; }
+    public string? ApiLatestVersion { get; set; }
+    public bool ApiUpdateAvailable { get; set; }
+    public string? DashboardVersion { get; set; }
+    public bool DashboardUpdateAvailable { get; set; }
+    public int? AptPendingCount { get; set; }
+    public int? AptSecurityCount { get; set; }
     public double? CpuUsage { get; set; }
     public double? MemoryUsage { get; set; }
     public double? DiskUsage { get; set; }
@@ -611,11 +617,12 @@ public class NodesService
                 summary.DiskUsage = TryGetDouble(disk, "usage");
             }
 
-            // Optional lightweight version fetch
+            // Optional lightweight version & apt updates fetch (works in readonly mode too)
             try
             {
                 using var vReq = new HttpRequestMessage(HttpMethod.Get, $"{node.Url}/api/version");
                 vReq.Headers.Add("X-Node-Api-Key", node.ApiKey);
+                vReq.Headers.Add("X-Master-Host", Environment.MachineName);
                 using var vResp = await client.SendAsync(vReq, cts.Token);
                 if (vResp.IsSuccessStatusCode)
                 {
@@ -624,7 +631,33 @@ public class NodesService
                     if (vDoc.RootElement.TryGetProperty("api", out var apiEl))
                     {
                         summary.ApiVersion = TryGetString(apiEl, "current");
+                        summary.ApiLatestVersion = TryGetString(apiEl, "latest");
+                        summary.ApiUpdateAvailable = apiEl.TryGetProperty("updateAvailable", out var ua) && ua.ValueKind == JsonValueKind.True;
                     }
+                    if (vDoc.RootElement.TryGetProperty("dashboard", out var dashEl))
+                    {
+                        summary.DashboardVersion = TryGetString(dashEl, "current");
+                        summary.DashboardUpdateAvailable = dashEl.TryGetProperty("updateAvailable", out var dua) && dua.ValueKind == JsonValueKind.True;
+                    }
+                }
+            }
+            catch
+            {
+                // Non-blocking
+            }
+
+            try
+            {
+                using var uReq = new HttpRequestMessage(HttpMethod.Get, $"{node.Url}/api/updates");
+                uReq.Headers.Add("X-Node-Api-Key", node.ApiKey);
+                uReq.Headers.Add("X-Master-Host", Environment.MachineName);
+                using var uResp = await client.SendAsync(uReq, cts.Token);
+                if (uResp.IsSuccessStatusCode)
+                {
+                    var uJson = await uResp.Content.ReadAsStringAsync(cts.Token);
+                    using var uDoc = JsonDocument.Parse(uJson);
+                    summary.AptPendingCount = TryGetInt(uDoc.RootElement, "totalCount");
+                    summary.AptSecurityCount = TryGetInt(uDoc.RootElement, "securityCount");
                 }
             }
             catch

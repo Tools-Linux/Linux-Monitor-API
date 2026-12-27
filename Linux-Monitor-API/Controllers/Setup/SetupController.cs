@@ -65,6 +65,7 @@ public class SetupController : ControllerBase
     private readonly ModulesService _modules;
     private readonly BackupRestoreService _backupRestore;
     private readonly UpdateSchedulerModuleService _systemUpdates;
+    private readonly DockerMonitorService _dockerMonitor;
     private readonly InformationServices _info;
     private readonly AuditService _audit;
     private readonly VersionService _version;
@@ -77,6 +78,7 @@ public class SetupController : ControllerBase
         ModulesService modules,
         BackupRestoreService backupRestore,
         UpdateSchedulerModuleService systemUpdates,
+        DockerMonitorService dockerMonitor,
         InformationServices info,
         AuditService audit,
         VersionService version)
@@ -88,6 +90,7 @@ public class SetupController : ControllerBase
         _modules = modules;
         _backupRestore = backupRestore;
         _systemUpdates = systemUpdates;
+        _dockerMonitor = dockerMonitor;
         _info = info;
         _audit = audit;
         _version = version;
@@ -111,6 +114,7 @@ public class SetupController : ControllerBase
         var sshSummary = await _modules.GetSshMonitorSummaryAsync(forceRefresh: false);
         var backupSummary = await _backupRestore.GetSummaryAsync(forceRefresh: false);
         var updatesSummary = await _systemUpdates.GetSummaryAsync(forceRefresh: false);
+        var dockerSummary = await _dockerMonitor.GetSummaryAsync(forceRefresh: false);
 
         var availableModules = new[]
         {
@@ -140,6 +144,15 @@ public class SetupController : ControllerBase
                 category = updatesSummary.Category,
                 repo = updatesSummary.Repo,
                 installed = updatesSummary.Installed
+            },
+            new
+            {
+                id = dockerSummary.Id,
+                name = dockerSummary.Name,
+                description = dockerSummary.Description,
+                category = dockerSummary.Category,
+                repo = dockerSummary.Repo,
+                installed = dockerSummary.Installed
             }
         };
 
@@ -347,6 +360,13 @@ public class SetupController : ControllerBase
             var (ok, msg) = _systemUpdates.TriggerInstallOrUpdate(update: false);
             if (ok) startedModules.Add("system-updates");
             moduleMessages.Add($"System Updates : {msg}");
+        }
+
+        if (requestedModules.Contains("docker-monitor"))
+        {
+            var (ok, msg) = _dockerMonitor.TriggerInstallOrUpdate(update: false);
+            if (ok) startedModules.Add("docker-monitor");
+            moduleMessages.Add($"Docker : {msg}");
         }
 
         var moduleMsg = moduleMessages.Count > 0 ? string.Join(" | ", moduleMessages) : null;
