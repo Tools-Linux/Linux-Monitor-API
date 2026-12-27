@@ -207,13 +207,15 @@ WHERE ts >= $since;";
         return output;
     }
 
+    /// <summary>
+    /// IP de la connexion. Ne jamais lire X-Forwarded-For ou CF-Connecting-IP ici : n'importe quel client
+    /// peut les inventer. UseForwardedHeaders (Program.cs) les applique déjà pour les proxys de confiance.
+    /// </summary>
     public static string GetClientIp(HttpContext context)
     {
-        var forwarded = context.Request.Headers["CF-Connecting-IP"].FirstOrDefault()
-                        ?? context.Request.Headers["X-Forwarded-For"].FirstOrDefault()?.Split(',')[0].Trim();
-        return !string.IsNullOrWhiteSpace(forwarded)
-            ? forwarded
-            : context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        var ip = context.Connection.RemoteIpAddress;
+        if (ip == null) return "unknown";
+        return (ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip).ToString();
     }
 
     public static string GetActor(HttpContext context, AuthService auth)

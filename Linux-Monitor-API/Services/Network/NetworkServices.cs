@@ -160,9 +160,6 @@ public class NetworkServices
         return count;
     }
 
-    // --------------------------------------------------------------------------
-    // Ports ouverts en écoute (ss -tulpn avec repli natif /proc/net + /proc/pid)
-    // --------------------------------------------------------------------------
     public async Task<(string Source, List<ListeningPortInfo> Ports)> GetListeningPortsAsync()
     {
         var ssPath = FindExecutable("ss");

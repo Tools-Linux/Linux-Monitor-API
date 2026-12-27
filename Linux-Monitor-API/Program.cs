@@ -13,6 +13,7 @@ using Linux_Monitor_API.Services.Accounts;
 using Linux_Monitor_API.Services.Memory;
 using Linux_Monitor_API.Services.Modules;
 using Linux_Monitor_API.Services.Network;
+using Linux_Monitor_API.Services.Nodes;
 using Linux_Monitor_API.Services.Power;
 using Linux_Monitor_API.Services.Processes;
 using Linux_Monitor_API.Services.Services;
@@ -23,7 +24,6 @@ using Linux_Monitor_API.Websocket;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.Extensions.FileProviders;
 
-// Support SSH CLI check: dotnet Linux-Monitor-API.dll --version
 if (args.Any(a => a is "--version" or "-v" or "version"))
 {
     var verSvc = new VersionService();
@@ -86,6 +86,9 @@ builder.Services.AddSingleton<ProcessesServices>();
 builder.Services.AddSingleton<ModulesService>();
 builder.Services.AddSingleton<BackupRestoreService>();
 builder.Services.AddSingleton<UpdateSchedulerModuleService>();
+builder.Services.AddSingleton<DockerMonitorService>();
+builder.Services.AddSingleton<SpeedtestModuleService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<SpeedtestModuleService>());
 builder.Services.AddSingleton<VersionService>();
 builder.Services.AddSingleton<SelfUpdateService>();
 builder.Services.AddSingleton<AuthService>();
@@ -108,13 +111,27 @@ builder.Services.AddSingleton<DiscordAlertService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<DiscordAlertService>());
 
 builder.Services.AddSingleton<SetupService>();
+builder.Services.AddSingleton<SetupCodeService>();
 builder.Services.AddSingleton<PowerService>();
+builder.Services.AddSingleton<NodesService>();
+builder.Services.AddHostedService<NodeHealthMonitorService>();
 builder.Services.AddHostedService<SensitiveCommandMonitorService>();
 
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
 var app = builder.Build();
+
+var setupCode = app.Services.GetRequiredService<SetupCodeService>();
+if (app.Services.GetRequiredService<AuthService>().IsEnabled)
+{
+    setupCode.Discard();
+}
+else
+{
+    setupCode.GetOrCreate();
+    Console.WriteLine($"Aucun mot de passe défini : le panel reste bloqué. Code d'installation : {setupCode.ShowCommand}");
+}
 
 var enableSwagger = app.Environment.IsDevelopment() ||
                     string.Equals(Environment.GetEnvironmentVariable("ENABLE_SWAGGER"), "true", StringComparison.OrdinalIgnoreCase);
@@ -123,13 +140,25 @@ if (enableSwagger)
     app.UseSwagger();
     app.UseSwaggerUI();
 }
-
-app.UseForwardedHeaders(new ForwardedHeadersOptions
+var forwardedHeaders = new ForwardedHeadersOptions
 {
     ForwardedHeaders = ForwardedHeaders.XForwardedProto | ForwardedHeaders.XForwardedFor
-});
+};
+var trustedProxies = (Environment.GetEnvironmentVariable("TRUSTED_PROXIES") ?? "")
+    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+foreach (var entry in trustedProxies)
+{
+    if (System.Net.IPAddress.TryParse(entry, out var proxyIp))
+        forwardedHeaders.KnownProxies.Add(proxyIp);
+    else if (System.Net.IPNetwork.TryParse(entry, out var proxyNetwork))
+        forwardedHeaders.KnownIPNetworks.Add(proxyNetwork);
+    else
+        Console.Error.WriteLine($"TRUSTED_PROXIES : entrée ignorée, IP ou réseau CIDR attendu : {entry}");
+}
+if (trustedProxies.Length > 0)
+    forwardedHeaders.ForwardLimit = null;
+app.UseForwardedHeaders(forwardedHeaders);
 
-// Security response headers
 app.Use(async (context, next) =>
 {
     context.Response.Headers["X-Content-Type-Options"] = "nosniff";
@@ -173,11 +202,20 @@ app.Use(async (context, next) =>
     await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Linux-Monitor est en maintenance. Réessayez dans quelques instants.\"}");
 });
 
-// Session authentication middleware for /api/* and /ws/* when login page is enabled
 app.Use(async (context, next) =>
 {
     var path = context.Request.Path;
     var isProtectedRoute = path.StartsWithSegments("/api") || path.StartsWithSegments("/ws");
+    var auth = context.RequestServices.GetRequiredService<AuthService>();
+    var hasPassword = auth.IsEnabled;
+    var setupUnlocked = !hasPassword && setupCode.IsUnlocked(context);
+
+    if (!isProtectedRoute && !hasPassword && !setupUnlocked)
+    {
+        var setup = context.RequestServices.GetRequiredService<SetupService>();
+        await SetupGatePage.WriteAsync(context, setupCode, createAccount: setup.IsCompleted);
+        return;
+    }
 
     if (isProtectedRoute)
     {
@@ -188,31 +226,115 @@ app.Use(async (context, next) =>
             path.Equals("/api/auth/status", StringComparison.OrdinalIgnoreCase) ||
             path.Equals("/api/auth/login", StringComparison.OrdinalIgnoreCase) ||
             path.Equals("/api/auth/logout", StringComparison.OrdinalIgnoreCase) ||
-            path.Equals("/api/setup/status", StringComparison.OrdinalIgnoreCase);
+            path.Equals("/api/setup/status", StringComparison.OrdinalIgnoreCase) ||
+            path.Equals("/api/setup/unlock", StringComparison.OrdinalIgnoreCase);
 
         if (!isPublic)
         {
-            var auth = context.RequestServices.GetRequiredService<AuthService>();
-            var setup = context.RequestServices.GetRequiredService<SetupService>();
             var isSetupActionRoute =
                 path.Equals("/api/setup/complete", StringComparison.OrdinalIgnoreCase) ||
                 path.Equals("/api/setup/skip", StringComparison.OrdinalIgnoreCase) ||
                 path.Equals("/api/setup/test-webhook", StringComparison.OrdinalIgnoreCase);
-
-            // Une fois l'instance configurée, /api/setup/* n'existe plus (404)
-            if (isSetupActionRoute && (setup.IsCompleted || auth.IsEnabled))
+            
+            if (hasPassword && isSetupActionRoute)
             {
                 context.Response.StatusCode = StatusCodes.Status404NotFound;
                 return;
             }
 
-            if (!isSetupActionRoute && auth.IsEnabled && !auth.ValidateRequest(context))
+            if (!hasPassword && !(isSetupActionRoute && setupUnlocked))
             {
-                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                context.Response.StatusCode = StatusCodes.Status403Forbidden;
                 context.Response.ContentType = "application/json";
-                await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Authentification requise.\"}");
+                await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Aucun mot de passe n'est encore défini. Ouvrez le panel dans un navigateur et saisissez le code d'installation.\"}");
                 return;
             }
+
+            if (hasPassword && !auth.ValidateRequest(context))
+            {
+                var nodesSvc = context.RequestServices.GetRequiredService<NodesService>();
+                var clientIp = AuditService.GetClientIp(context);
+                var providedKey = context.Request.Headers["X-Node-Api-Key"].FirstOrDefault();
+                var (keyStatus, keyPerm) = !NodeProxyHandler.IsMasterOnlyPath(path)
+                    ? nodesSvc.ValidateIncomingAgentKey(providedKey, context.Request.Method, path, clientIp)
+                    : (NodeKeyValidationResult.NoHeader, "readonly");
+
+                if (keyStatus == NodeKeyValidationResult.RateLimited)
+                {
+                    context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                    context.Response.ContentType = "application/json";
+                    await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Trop de tentatives de clé Node API invalides. IP temporairement bloquée (10 min).\"}");
+                    return;
+                }
+
+                if (keyStatus == NodeKeyValidationResult.IpNotAllowed)
+                {
+                    context.RequestServices.GetRequiredService<AuditService>().Log(
+                        "security",
+                        "critical",
+                        "IP Master non autorisée (Node Agent)",
+                        "node-agent",
+                        clientIp,
+                        $"Tentative d'accès Node API refusée : IP {clientIp} absente de la liste blanche Master.",
+                        false);
+                    context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    context.Response.ContentType = "application/json";
+                    await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Votre adresse IP n'est pas autorisée à interroger ce node.\"}");
+                    return;
+                }
+
+                if (keyStatus == NodeKeyValidationResult.ReadOnlyBlocked)
+                {
+                    context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    context.Response.ContentType = "application/json";
+                    await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Mode lecture seule strict actif sur ce node : cet accès sensible ou cette action est bloqué.\"}");
+                    return;
+                }
+
+                if (keyStatus == NodeKeyValidationResult.Invalid)
+                {
+                    context.RequestServices.GetRequiredService<AuditService>().Log(
+                        "security",
+                        "critical",
+                        "Clé Node API invalide",
+                        "node-agent",
+                        clientIp,
+                        $"Clé X-Node-Api-Key rejetée depuis {clientIp} sur {path.Value}.",
+                        false);
+                }
+
+                if (keyStatus != NodeKeyValidationResult.Allowed)
+                {
+                    context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                    context.Response.ContentType = "application/json";
+                    await context.Response.WriteAsync("{\"ok\":false,\"message\":\"Authentification requise.\"}");
+                    return;
+                }
+                
+                var masterHost = context.Request.Headers["X-Master-Host"].FirstOrDefault();
+                if (nodesSvc.RecordMasterConnection(clientIp, masterHost, path.Value ?? "/api", keyPerm))
+                {
+                    var auditSvc = context.RequestServices.GetRequiredService<AuditService>();
+                    auditSvc.Log(
+                        "nodes",
+                        "info",
+                        "Connexion Master établie",
+                        NodesService.SanitizeHostLabel(masterHost, clientIp),
+                        clientIp,
+                        $"Un serveur Master ({NodesService.SanitizeHostLabel(masterHost, clientIp)}) s'est connecté en mode {(keyPerm == "full" ? "Contrôle complet" : "Lecture seule")}.",
+                        true);
+                }
+            }
+        }
+    }
+    
+    var isMasterAuthenticated = (hasPassword && auth.ValidateRequest(context)) || (!hasPassword && setupUnlocked);
+    if (isMasterAuthenticated)
+    {
+        var proxyNodes = context.RequestServices.GetRequiredService<NodesService>();
+        if (await NodeProxyHandler.TryProxyAsync(context, proxyNodes))
+        {
+            return;
         }
     }
 
@@ -226,7 +348,6 @@ app.UseWebSockets(new WebSocketOptions
     KeepAliveInterval = TimeSpan.FromSeconds(30)
 });
 
-// Optional static hosting for built Dashboard (wwwroot or FRONTEND_DIST_PATH)
 var frontendDist = Environment.GetEnvironmentVariable("FRONTEND_DIST_PATH");
 if (string.IsNullOrWhiteSpace(frontendDist))
 {
@@ -318,7 +439,6 @@ app.Map("/ws/services", async context =>
 
 app.MapControllers();
 
-// SPA fallback if serving frontend
 if (!string.IsNullOrWhiteSpace(frontendDist) && Directory.Exists(frontendDist))
 {
     var indexFile = Path.Combine(Path.GetFullPath(frontendDist), "index.html");

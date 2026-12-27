@@ -1,8 +1,8 @@
 # Linux-Monitor API
 
-> **API ASP.NET Core (.NET 8) légère, temps réel et durcie pour superviser et administrer des serveurs Linux (REST + WebSockets + SQLite).**
+> **API ASP.NET Core (.NET 11) légère, temps réel et durcie pour superviser et administrer des serveurs Linux (REST + WebSockets + SQLite).**
 
-![.NET 8](https://img.shields.io/badge/.NET-8.0-512BD4?logo=dotnet&logoColor=white)
+![.NET 11](https://img.shields.io/badge/.NET-11.0-512BD4?logo=dotnet&logoColor=white)
 ![SQLite](https://img.shields.io/badge/Database-SQLite%20WAL-003B57?logo=sqlite&logoColor=white)
 ![Linux](https://img.shields.io/badge/OS-Linux%20(x64%20%7C%20ARM64)-FCC624?logo=linux&logoColor=black)
 ![Security](https://img.shields.io/badge/Security-PBKDF2%20%2B%20HMAC%20%2B%20Audit-10B981)
@@ -41,10 +41,10 @@
   - **Surveillance des commandes sensibles** en arrière-plan (12 règles intégrées + règles personnalisées + masquage des secrets + protection anti-ReDoS).
   - **Rapport quotidien (Daily Digest)** planifiable avec sélection du **fuseau horaire IANA** (`Europe/Paris`, `America/Toronto`, `UTC`, etc.) + déclenchement manuel.
 - **Administration sécurisée** :
-  - Détection et exécution de **`apt upgrade`** en direct (verrouillé si auth désactivée).
+  - Détection et exécution de **`apt upgrade`** en direct.
   - Détection `/var/run/reboot-required` et actions **`reboot` / `shutdown`** (protégées par mot de passe admin + confirmation + audit + embed Discord).
   - **Gestionnaire de modules Tools-Linux** (`SSH-Monitor` et `Linux-Monitor-Backup` : installation, mise à jour, configuration et suppression ; sauvegardes planifiées et restauration).
-  - **Assistant de premier démarrage** (`/api/setup/*`) strictement à usage unique, puis désactivé définitivement en `404`.
+  - **Assistant de premier démarrage** (`/api/setup/*`) protégé par un code d'installation, strictement à usage unique, puis désactivé définitivement en `404`.
   - Suivi des versions GitHub (`vX.Y.Z`) + mise à jour web en 1 clic (`SelfUpdateService`).
 
 ---
@@ -52,7 +52,9 @@
 ## Compatibilité OS
 
 - **Support complet (100 %)** : Debian 11/12/13, Ubuntu 20.04/22.04/24.04+, Proxmox VE, Raspberry Pi OS (64-bit) — architectures **x86_64** et **ARM64**.
-- **Support partiel** : Fedora / Rocky / AlmaLinux / RHEL (`dnf`), Arch Linux, conteneurs Docker/LXC (sans `systemd` ni `apt`, les replis natifs `/proc` prennent le relais). Les distributions sans gestionnaire `apt` ou `dnf` doivent fournir `git`, `curl`, `jq`, Node.js 18+ et le SDK .NET 8.
+- **Support partiel** : Fedora / Rocky / AlmaLinux / RHEL (`dnf`), Arch Linux, conteneurs Docker/LXC (sans `systemd` ni `apt`, les replis natifs `/proc` prennent le relais). Les distributions sans gestionnaire `apt` ou `dnf` doivent fournir `git`, `curl`, `jq`, Node.js 18+ et le SDK .NET 11.
+- **Processeur** : .NET 11 exige un CPU **x86-64-v2** (SSE4.2, POPCNT) ou ARM64. Sur une VM Proxmox, choisissez le type de CPU `x86-64-v2-AES` ou `host` : `kvm64` ne convient pas.
+- **Versions prises en charge par Microsoft pour .NET 11** : Debian 13, Ubuntu 22.04/24.04/26.04. Debian 11/12 et Ubuntu 20.04 restent utilisables techniquement, sans support officiel de Microsoft.
 
 ---
 
@@ -93,6 +95,23 @@ Option de port personnalisé (défaut `5000`) :
 curl -fsSL https://raw.githubusercontent.com/Tools-Linux/Linux-Monitor-API/main/install.sh | sudo bash -s -- --install --port 8080
 ```
 
+### Première connexion
+
+Le panel reste bloqué tant qu'aucun mot de passe n'existe. À la fin de l'installation, le script affiche un **code d'installation** : le panel le demande à la première ouverture, puis lance l'assistant. Pour le réafficher :
+
+```bash
+sudo cat /opt/linux-monitor/data/setup-code
+```
+
+### Mot de passe oublié
+
+```bash
+sudo rm /opt/linux-monitor/data/auth.json
+sudo linux-monitor restart
+```
+
+Le panel demande alors un nouveau code d'installation et un nouveau mot de passe. Les autres réglages sont conservés.
+
 ### Vérifier la version en SSH
 
 ```bash
@@ -120,15 +139,24 @@ Le mode maintenance affiche la page embarquée dans le Dashboard, renvoie `503` 
 | `DATA_DIR` | `<app>/data` | Dossier persistant (`chmod 700`) contenant `monitor.db`, `auth.json`, `alerts.json` et `setup.json` (tous en `chmod 600`). |
 | `FRONTEND_DIST_PATH` | `<app>/wwwroot` | Chemin vers le dossier `dist/` compilé de `Linux-Monitor-Dashboard` (servi avec `Cache-Control: no-cache` sur `index.html`). |
 | `CORS_ORIGINS` | `localhost:5173` | Origines cross-origin autorisées (séparées par des virgules). Inutile en déploiement même-origine. |
+| `TRUSTED_PROXIES` | *(vide)* | IP ou réseaux CIDR des reverse proxys installés sur une **autre** machine (séparés par des virgules). Un proxy sur le même serveur est déjà accepté. |
 | `ENABLE_SWAGGER` | `false` (prod) | Mettre à `true` pour activer Swagger UI hors environnement Development. |
+
+Pour ajouter une variable sans la perdre à la prochaine mise à jour, lancez `sudo systemctl edit linux-monitor`, ajoutez par exemple les lignes ci-dessous, puis `sudo linux-monitor restart` :
+
+```ini
+[Service]
+Environment=TRUSTED_PROXIES=192.168.1.10
+```
 
 ---
 
 ## Sécurité
 
-- **Authentification** : PBKDF2-SHA256 (100 000 itérations), tokens signés HMAC-SHA256, cookie `HttpOnly` + `SameSite=Lax` + `Secure` sous HTTPS/reverse-proxy (`ForwardedHeaders`), anti-brute-force (5 tentatives / 5 min par IP).
+- **Authentification obligatoire** : PBKDF2-SHA256 (100 000 itérations), tokens signés HMAC-SHA256, cookie `HttpOnly` + `SameSite=Lax` + `Secure` sous HTTPS/reverse-proxy (`ForwardedHeaders`), anti-brute-force (5 tentatives / 5 min par IP). Si `auth.json` est illisible, l'accès est bloqué.
+- **Reverse proxy** : l'IP du client n'est lue dans `X-Forwarded-For` que si la requête vient du serveur lui-même ou d'un proxy déclaré dans `TRUSTED_PROXIES`. Le proxy doit ajouter cet en-tête (nginx : `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`), sinon l'anti-brute-force peut être contourné.
 - **Révocation instantanée** : `POST /api/auth/sessions/revoke-all` régénère une nouvelle clé HMAC de 32 octets aléatoires et invalide instantanément tous les tokens actifs.
-- **Verrouillage du setup** : une fois `setup.json` complété ou l'authentification activée, `POST /api/setup/*` retourne `404 Not Found` (aucun endpoint de reset exposé).
+- **Verrouillage du setup** : l'assistant exige le code d'installation, lisible uniquement sur le serveur par root. Une fois le mot de passe créé, `POST /api/setup/*` retourne `404 Not Found` (aucun endpoint de reset exposé).
 - **Zéro shell injection / SQL injection** : utilisation exclusive de `ProcessStartInfo.ArgumentList`, requêtes SQLite paramétrées, validation stricte des noms de services, chemins dossiers, cibles `ping` (avec rate-limit par IP) et fuseaux horaires.
 - **Anti-ReDoS & masquage secrets** : validation des Regex utilisateur + timeout strict `100 ms`, masquage automatique des mots de passe/tokens/webhooks avant audit et Discord, rejet des symlinks lors de la lecture des historiques shell.
 - **En-têtes HTTP** : `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`.
@@ -137,7 +165,7 @@ Le mode maintenance affiche la page embarquée dans le Dashboard, renvoie `503` 
 
 ## Référence API (REST & WebSockets)
 
-> Lorsque la page de connexion est activée, **toutes les routes `/api/*` et `/ws/*`** exigent une session valide (sauf `/api/health`, `GET /api/version`, `/api/auth/status`, `/api/auth/login`, `/api/auth/logout` et `GET /api/setup/status`).
+> **Toutes les routes `/api/*` et `/ws/*`** exigent une session valide (sauf `/api/health`, `GET /api/version`, `/api/auth/status`, `/api/auth/login`, `/api/auth/logout`, `GET /api/setup/status` et `POST /api/setup/unlock`). Tant qu'aucun mot de passe n'existe, elles répondent `403`.
 
 ### Santé, Versions & Mise à jour web
 | Méthode | Route | Description |
@@ -152,12 +180,13 @@ Le mode maintenance affiche la page embarquée dans le Dashboard, renvoie `503` 
 | --- | --- | --- |
 | `GET` | `/api/auth/status` | État de l'authentification et de la session courante |
 | `POST` | `/api/auth/login` / `/logout` | Connexion / Déconnexion |
-| `PUT` | `/api/auth/config` | Active/désactive la page de connexion ou modifie les identifiants |
+| `PUT` | `/api/auth/config` | Modifie les identifiants (la connexion ne peut pas être désactivée) |
 | `GET` | `/api/auth/sessions` | Liste les sessions actives (appareil, IP, dates, `isCurrent`) |
 | `DELETE` | `/api/auth/sessions/{sid}` | Révoque une session précise |
 | `POST` | `/api/auth/sessions/revoke-all` | Régénère le secret HMAC et déconnecte toutes les sessions (`keepCurrent` optionnel) |
 | `GET` | `/api/setup/status` | Indique si l'instance est déjà configurée |
-| `POST` | `/api/setup/complete`, `/skip`, `/test-webhook` | Configuration initiale (retourne `404` définitivement une fois configuré) |
+| `POST` | `/api/setup/unlock` | Vérifie le code d'installation et ouvre l'assistant |
+| `POST` | `/api/setup/complete`, `/test-webhook` | Configuration initiale (retourne `404` définitivement une fois configuré) |
 
 ### Métriques, Historique SQLite, Disques & Réseau
 | Méthode | Route | Description |
@@ -175,7 +204,7 @@ Le mode maintenance affiche la page embarquée dans le Dashboard, renvoie `503` 
 | Méthode | Route | Description |
 | --- | --- | --- |
 | `GET` | `/api/services` | Liste et statut des unités `systemd` |
-| `POST` | `/api/services/{name}/{start\|stop\|restart}` | Contrôle d'un service `systemd` (audité) |
+| `POST` | `/api/services/{name}/{start\|stop\|restart}` | Contrôle d'un service `systemd` (audité). Refuse ceux qui éteignent, redémarrent ou mettent en veille la machine |
 | `GET` | `/api/processes?limit=60` | Top des processus actifs |
 | `GET` | `/api/logs?count=120` | Journaux système unifiés |
 | `GET` | `/api/accounts` | Comptes Linux (`/etc/passwd`) |

@@ -7,6 +7,7 @@ public class DiskSnapshot
     public double FreeGb { get; set; }
     public double Usage { get; set; }
     public List<DiskInfo> Disks { get; set; } = [];
+    public List<PhysicalDiskInfo> PhysicalDisks { get; set; } = new();
 }
 
 public class DiskInfo
@@ -51,4 +52,15 @@ public class DiskFoldersSnapshot
     public double TotalGB { get; set; }
     public bool Truncated { get; set; }
     public List<DiskFolderEntry> Folders { get; set; } = [];
+}
+public class PhysicalDiskInfo
+{
+    public string Device { get; set; } = "";
+    public string Model { get; set; } = "";
+    public double SizeGB { get; set; }
+    public double? TempC { get; set; }
+    public double ReadMBps { get; set; }
+    public double WriteMBps { get; set; }
+    public string Health { get; set; } = "unknown";
+    public int? HealthPercent { get; set; }
 }
