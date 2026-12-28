@@ -169,6 +169,27 @@ public class DiscordAlertService : BackgroundService
         if (digestTz.Length > 64 || !IsValidTimeZone(digestTz))
             return (false, $"Fuseau horaire invalide : « {digestTz} ».", GetConfig());
 
+        var incomingChannels = incoming.Channels ?? new NotificationChannelsConfig();
+        var tg = incomingChannels.Telegram ?? new TelegramChannelConfig();
+        var ntfy = incomingChannels.Ntfy ?? new NtfyChannelConfig();
+        var gotify = incomingChannels.Gotify ?? new GotifyChannelConfig();
+        var gw = incomingChannels.GenericWebhook ?? new GenericWebhookChannelConfig();
+
+        var ntfyUrl = string.IsNullOrWhiteSpace(ntfy.ServerUrl) ? "https://ntfy.sh" : ntfy.ServerUrl.Trim().TrimEnd('/');
+        if (ntfy.Enabled && (!IsValidHttpUrl(ntfyUrl) || string.IsNullOrWhiteSpace(ntfy.Topic)))
+            return (false, "ntfy : indiquez une URL de serveur valide et un nom de topic.", GetConfig());
+
+        var gotifyUrl = (gotify.ServerUrl ?? "").Trim().TrimEnd('/');
+        if (gotify.Enabled && (!IsValidHttpUrl(gotifyUrl) || string.IsNullOrWhiteSpace(gotify.AppToken)))
+            return (false, "Gotify : indiquez une URL de serveur valide et un jeton d'application.", GetConfig());
+
+        var gwUrl = (gw.Url ?? "").Trim();
+        if (gw.Enabled && !IsValidHttpUrl(gwUrl))
+            return (false, "Webhook générique : indiquez une URL HTTP/HTTPS valide.", GetConfig());
+
+        if (tg.Enabled && (string.IsNullOrWhiteSpace(tg.BotToken) || string.IsNullOrWhiteSpace(tg.ChatId)))
+            return (false, "Telegram : indiquez un Bot Token et un Chat ID.", GetConfig());
+
         lock (_configLock)
         {
             var sanitized = new AlertConfig
@@ -176,6 +197,34 @@ public class DiscordAlertService : BackgroundService
                 Enabled = incoming.Enabled,
                 DiscordWebhookUrl = url,
                 CooldownMinutes = Math.Clamp(incoming.CooldownMinutes, 1, 1440),
+                Channels = new NotificationChannelsConfig
+                {
+                    Telegram = new TelegramChannelConfig
+                    {
+                        Enabled = tg.Enabled,
+                        BotToken = (tg.BotToken ?? "").Trim(),
+                        ChatId = (tg.ChatId ?? "").Trim()
+                    },
+                    Ntfy = new NtfyChannelConfig
+                    {
+                        Enabled = ntfy.Enabled,
+                        ServerUrl = ntfyUrl,
+                        Topic = (ntfy.Topic ?? "").Trim().TrimStart('/'),
+                        AccessToken = (ntfy.AccessToken ?? "").Trim()
+                    },
+                    Gotify = new GotifyChannelConfig
+                    {
+                        Enabled = gotify.Enabled,
+                        ServerUrl = gotifyUrl,
+                        AppToken = (gotify.AppToken ?? "").Trim()
+                    },
+                    GenericWebhook = new GenericWebhookChannelConfig
+                    {
+                        Enabled = gw.Enabled,
+                        Url = gwUrl,
+                        AuthHeader = (gw.AuthHeader ?? "").Trim()
+                    }
+                },
                 Thresholds = new AlertThresholds
                 {
                     Cpu = Math.Clamp(incoming.Thresholds?.Cpu ?? 85, 10, 100),
@@ -258,8 +307,8 @@ public class DiscordAlertService : BackgroundService
         CancellationToken ct = default)
     {
         var cfg = GetConfig();
-        if (!IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl))
-            return (false, "Aucun webhook Discord configuré.");
+        if (!IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl) && !HasAnyExtraChannel(cfg))
+            return (false, "Aucun canal de notification configuré.");
 
         var host = Environment.MachineName;
         var isShutdown = action.Equals("shutdown", StringComparison.OrdinalIgnoreCase);
@@ -313,8 +362,8 @@ public class DiscordAlertService : BackgroundService
             ? overrideWebhookUrl.Trim()
             : cfg.DiscordWebhookUrl;
 
-        if (!IsValidDiscordWebhookUrl(targetWebhook))
-            return (false, "Aucun webhook Discord valide configuré (ni sur le module, ni dans les Paramètres globaux).");
+        if (!IsValidDiscordWebhookUrl(targetWebhook) && !HasAnyExtraChannel(cfg))
+            return (false, "Aucun canal de notification configuré (ni Discord, ni Telegram/ntfy/Gotify/Webhook).");
 
         var host = Environment.MachineName;
         var payload = new
@@ -348,8 +397,8 @@ public class DiscordAlertService : BackgroundService
         CancellationToken ct = default)
     {
         var cfg = GetConfig();
-        if (!cfg.Enabled || !IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl))
-            return (false, "Alertes Discord désactivées ou webhook non configuré.");
+        if (!cfg.Enabled || !HasAnyConfiguredChannel(cfg))
+            return (false, "Alertes désactivées ou aucun canal configuré.");
 
         var masterHost = Environment.MachineName;
         var title = isOnline
@@ -407,8 +456,8 @@ public class DiscordAlertService : BackgroundService
         CancellationToken ct = default)
     {
         var cfg = GetConfig();
-        if (!IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl))
-            return (false, "Aucun webhook Discord configuré.");
+        if (!IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl) && !HasAnyExtraChannel(cfg))
+            return (false, "Aucun canal de notification configuré.");
 
         var host = Environment.MachineName;
         var isCritical = rule.Severity.Equals("critical", StringComparison.OrdinalIgnoreCase);
@@ -454,8 +503,8 @@ public class DiscordAlertService : BackgroundService
             ? cfg.DiscordWebhookUrl
             : overrideWebhookUrl.Trim();
 
-        if (!IsValidDiscordWebhookUrl(webhookUrl))
-            return (false, "Veuillez configurer une URL de webhook Discord valide.");
+        if (!IsValidDiscordWebhookUrl(webhookUrl) && !HasAnyExtraChannel(cfg))
+            return (false, "Veuillez configurer au moins un canal de notification (Discord, Telegram, ntfy, Gotify ou Webhook).");
 
         var cpu = await _cpuServices.Get();
         var mem = await _memoryServices.GetAsync();
@@ -570,7 +619,7 @@ public class DiscordAlertService : BackgroundService
             try
             {
                 var cfg = GetConfig();
-                if (IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl))
+                if (HasAnyConfiguredChannel(cfg))
                 {
                     if (cfg.Enabled)
                         await CheckAndNotifyAsync(cfg, stoppingToken);
@@ -657,7 +706,7 @@ public class DiscordAlertService : BackgroundService
 
     private async Task CheckAndSendDailyDigestAsync(AlertConfig cfg, CancellationToken ct)
     {
-        if (!cfg.DailyDigest.Enabled || !IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl))
+        if (!cfg.DailyDigest.Enabled || !HasAnyConfiguredChannel(cfg))
             return;
 
         var tz = ResolveTimeZone(cfg.DailyDigest.TimeZone);
@@ -796,27 +845,254 @@ public class DiscordAlertService : BackgroundService
         }
     }
 
+    public async Task<(bool Ok, string Message)> SendTestChannelAsync(TestChannelRequest req, CancellationToken ct = default)
+    {
+        var cfg = GetConfig();
+        var ch = req.Channels ?? cfg.Channels ?? new NotificationChannelsConfig();
+        var host = Environment.MachineName;
+        var title = $"Test Linux-Monitor — {host}";
+        var body = $"Notification de test envoyée avec succès depuis le serveur {host}.";
+
+        return (req.Channel ?? "").Trim().ToLowerInvariant() switch
+        {
+            "telegram" => await SendToTelegramAsync(ch.Telegram, title, body, ct),
+            "ntfy" => await SendToNtfyAsync(ch.Ntfy, title, body, priority: 3, ct),
+            "gotify" => await SendToGotifyAsync(ch.Gotify, title, body, priority: 5, ct),
+            "webhook" => await SendToGenericWebhookAsync(ch.GenericWebhook, title, body, 0x10B981, ct),
+            _ => (false, "Canal inconnu (attendu : telegram, ntfy, gotify ou webhook).")
+        };
+    }
+
     private async Task<(bool Ok, string Message)> PostToDiscordAsync(
         string webhookUrl,
         object payload,
         CancellationToken ct = default)
     {
+        var cfg = GetConfig();
+        var json = JsonSerializer.Serialize(payload, JsonOptions);
+        var (title, body, color) = ExtractPlainMessage(json);
+        var priority = color == 0xEF4444 ? 5 : color == 0xF59E0B ? 4 : 3;
+
+        var tasks = new List<(string Name, Task<(bool Ok, string Msg)> Task)>();
+
+        if (IsValidDiscordWebhookUrl(webhookUrl))
+            tasks.Add(("Discord", SendRawToDiscordAsync(webhookUrl, json, ct)));
+
+        var ch = cfg.Channels ?? new NotificationChannelsConfig();
+        if (ch.Telegram.Enabled)
+            tasks.Add(("Telegram", SendToTelegramAsync(ch.Telegram, title, body, ct)));
+        if (ch.Ntfy.Enabled)
+            tasks.Add(("ntfy", SendToNtfyAsync(ch.Ntfy, title, body, priority, ct)));
+        if (ch.Gotify.Enabled)
+            tasks.Add(("Gotify", SendToGotifyAsync(ch.Gotify, title, body, priority + 2, ct)));
+        if (ch.GenericWebhook.Enabled)
+            tasks.Add(("Webhook", SendToGenericWebhookAsync(ch.GenericWebhook, title, body, color, ct)));
+
+        if (tasks.Count == 0)
+            return (false, "Aucun canal de notification actif.");
+
+        await Task.WhenAll(tasks.Select(t => t.Task));
+
+        var okNames = new List<string>();
+        var errParts = new List<string>();
+        foreach (var (name, task) in tasks)
+        {
+            var (ok, msg) = task.Result;
+            if (ok) okNames.Add(name);
+            else errParts.Add($"{name}: {msg}");
+        }
+
+        if (okNames.Count > 0)
+        {
+            var summary = $"Envoyé via {string.Join(", ", okNames)}" +
+                          (errParts.Count > 0 ? $" (échecs : {string.Join(" ; ", errParts)})" : " !");
+            return (true, summary);
+        }
+
+        return (false, string.Join(" | ", errParts));
+    }
+
+    private async Task<(bool Ok, string Message)> SendRawToDiscordAsync(string webhookUrl, string json, CancellationToken ct)
+    {
         try
         {
-            var json = JsonSerializer.Serialize(payload, JsonOptions);
             using var content = new StringContent(json, Encoding.UTF8, "application/json");
             using var response = await _httpClient.PostAsync(webhookUrl, content, ct);
-
             if (response.IsSuccessStatusCode)
-                return (true, "Embed Discord envoyé avec succès !");
-
-            var body = await response.Content.ReadAsStringAsync(ct);
-            return (false, $"Discord a renvoyé HTTP {(int)response.StatusCode}: {body}");
+                return (true, "Embed Discord envoyé !");
+            var respBody = await response.Content.ReadAsStringAsync(ct);
+            return (false, $"HTTP {(int)response.StatusCode}: {respBody}");
         }
         catch (Exception ex)
         {
-            return (false, $"Erreur d'envoi vers Discord : {ex.Message}");
+            return (false, ex.Message);
         }
+    }
+
+    private async Task<(bool Ok, string Message)> SendToTelegramAsync(TelegramChannelConfig tg, string title, string body, CancellationToken ct)
+    {
+        var token = (tg.BotToken ?? "").Trim();
+        var chatId = (tg.ChatId ?? "").Trim();
+        if (string.IsNullOrEmpty(token) || string.IsNullOrEmpty(chatId))
+            return (false, "Bot Token ou Chat ID manquant.");
+
+        try
+        {
+            var text = $"{title}\n\n{body}";
+            if (text.Length > 3900) text = text[..3900] + "…";
+            var payload = JsonSerializer.Serialize(new { chat_id = chatId, text, disable_web_page_preview = true });
+            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+            using var resp = await _httpClient.PostAsync($"https://api.telegram.org/bot{token}/sendMessage", content, ct);
+            if (resp.IsSuccessStatusCode) return (true, "Message Telegram envoyé !");
+            return (false, $"HTTP {(int)resp.StatusCode}: {await resp.Content.ReadAsStringAsync(ct)}");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    private async Task<(bool Ok, string Message)> SendToNtfyAsync(NtfyChannelConfig ntfy, string title, string body, int priority, CancellationToken ct)
+    {
+        var baseUrl = string.IsNullOrWhiteSpace(ntfy.ServerUrl) ? "https://ntfy.sh" : ntfy.ServerUrl.Trim().TrimEnd('/');
+        var topic = (ntfy.Topic ?? "").Trim().TrimStart('/');
+        if (!IsValidHttpUrl(baseUrl) || string.IsNullOrEmpty(topic))
+            return (false, "Serveur ntfy ou topic invalide.");
+
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/{Uri.EscapeDataString(topic)}");
+            req.Content = new StringContent(body, Encoding.UTF8, "text/plain");
+            var safeTitle = new string(title.Where(c => c >= 32 && c <= 126).ToArray()).Trim();
+            if (!string.IsNullOrEmpty(safeTitle))
+                req.Headers.TryAddWithoutValidation("Title", safeTitle);
+            req.Headers.TryAddWithoutValidation("Priority", Math.Clamp(priority, 1, 5).ToString());
+            if (!string.IsNullOrWhiteSpace(ntfy.AccessToken))
+                req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {ntfy.AccessToken.Trim()}");
+
+            using var resp = await _httpClient.SendAsync(req, ct);
+            if (resp.IsSuccessStatusCode) return (true, "Notification ntfy envoyée !");
+            return (false, $"HTTP {(int)resp.StatusCode}");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    private async Task<(bool Ok, string Message)> SendToGotifyAsync(GotifyChannelConfig gotify, string title, string body, int priority, CancellationToken ct)
+    {
+        var baseUrl = (gotify.ServerUrl ?? "").Trim().TrimEnd('/');
+        var token = (gotify.AppToken ?? "").Trim();
+        if (!IsValidHttpUrl(baseUrl) || string.IsNullOrEmpty(token))
+            return (false, "URL Gotify ou jeton manquant.");
+
+        try
+        {
+            var payload = JsonSerializer.Serialize(new { title, message = body, priority = Math.Clamp(priority, 1, 10) });
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/message");
+            req.Headers.TryAddWithoutValidation("X-Gotify-Key", token);
+            req.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+            using var resp = await _httpClient.SendAsync(req, ct);
+            if (resp.IsSuccessStatusCode) return (true, "Notification Gotify envoyée !");
+            return (false, $"HTTP {(int)resp.StatusCode}");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    private async Task<(bool Ok, string Message)> SendToGenericWebhookAsync(GenericWebhookChannelConfig gw, string title, string body, int color, CancellationToken ct)
+    {
+        var url = (gw.Url ?? "").Trim();
+        if (!IsValidHttpUrl(url))
+            return (false, "URL de webhook générique invalide.");
+
+        try
+        {
+            var severity = color == 0xEF4444 ? "critical" : color == 0xF59E0B ? "warning" : "info";
+            var payload = JsonSerializer.Serialize(new
+            {
+                source = "linux-monitor",
+                host = Environment.MachineName,
+                severity,
+                title,
+                message = body,
+                text = $"*{title}*\n{body}", // Compatible Slack / Mattermost
+                timestamp = DateTimeOffset.UtcNow.ToString("O")
+            });
+            using var req = new HttpRequestMessage(HttpMethod.Post, url);
+            req.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+            if (!string.IsNullOrWhiteSpace(gw.AuthHeader))
+                req.Headers.TryAddWithoutValidation("Authorization", gw.AuthHeader.Trim());
+
+            using var resp = await _httpClient.SendAsync(req, ct);
+            if (resp.IsSuccessStatusCode) return (true, "Webhook générique envoyé !");
+            return (false, $"HTTP {(int)resp.StatusCode}");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    private static (string Title, string Body, int Color) ExtractPlainMessage(string discordPayloadJson)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(discordPayloadJson);
+            if (doc.RootElement.TryGetProperty("embeds", out var embeds) &&
+                embeds.ValueKind == JsonValueKind.Array && embeds.GetArrayLength() > 0)
+            {
+                var first = embeds[0];
+                var title = first.TryGetProperty("title", out var t) ? t.GetString() ?? "Linux-Monitor" : "Linux-Monitor";
+                var desc = first.TryGetProperty("description", out var d) ? d.GetString() ?? "" : "";
+                var color = first.TryGetProperty("color", out var c) && c.TryGetInt32(out var ci) ? ci : 0x3B82F6;
+
+                var sb = new StringBuilder();
+                if (!string.IsNullOrWhiteSpace(desc))
+                    sb.AppendLine(StripMarkdown(desc));
+
+                if (first.TryGetProperty("fields", out var fields) && fields.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var f in fields.EnumerateArray())
+                    {
+                        var fn = f.TryGetProperty("name", out var n) ? n.GetString() : null;
+                        var fv = f.TryGetProperty("value", out var v) ? v.GetString() : null;
+                        if (!string.IsNullOrWhiteSpace(fn) && !string.IsNullOrWhiteSpace(fv))
+                            sb.AppendLine($"• {fn} : {StripMarkdown(fv)}");
+                    }
+                }
+
+                return (title, sb.ToString().Trim(), color);
+            }
+        }
+        catch { }
+        return ("Linux-Monitor", "Nouvelle notification Linux-Monitor.", 0x3B82F6);
+    }
+
+    private static string StripMarkdown(string s) =>
+        s.Replace("**", "").Replace("```", "").Replace("`", "");
+
+    public static bool HasAnyExtraChannel(AlertConfig cfg)
+    {
+        var ch = cfg.Channels;
+        if (ch == null) return false;
+        return (ch.Telegram.Enabled && !string.IsNullOrWhiteSpace(ch.Telegram.BotToken) && !string.IsNullOrWhiteSpace(ch.Telegram.ChatId))
+            || (ch.Ntfy.Enabled && !string.IsNullOrWhiteSpace(ch.Ntfy.Topic))
+            || (ch.Gotify.Enabled && IsValidHttpUrl(ch.Gotify.ServerUrl) && !string.IsNullOrWhiteSpace(ch.Gotify.AppToken))
+            || (ch.GenericWebhook.Enabled && IsValidHttpUrl(ch.GenericWebhook.Url));
+    }
+
+    public static bool HasAnyConfiguredChannel(AlertConfig cfg) =>
+        IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl) || HasAnyExtraChannel(cfg);
+
+    public static bool IsValidHttpUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return false;
+        return Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
+               (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp);
     }
 
     public static bool IsValidDiscordWebhookUrl(string? url)
@@ -914,6 +1190,34 @@ public class DiscordAlertService : BackgroundService
                 Hour = src.DailyDigest.Hour,
                 Minute = src.DailyDigest.Minute,
                 LastSentDate = src.DailyDigest.LastSentDate
+            },
+            Channels = new NotificationChannelsConfig
+            {
+                Telegram = new TelegramChannelConfig
+                {
+                    Enabled = src.Channels?.Telegram?.Enabled ?? false,
+                    BotToken = src.Channels?.Telegram?.BotToken ?? "",
+                    ChatId = src.Channels?.Telegram?.ChatId ?? ""
+                },
+                Ntfy = new NtfyChannelConfig
+                {
+                    Enabled = src.Channels?.Ntfy?.Enabled ?? false,
+                    ServerUrl = string.IsNullOrWhiteSpace(src.Channels?.Ntfy?.ServerUrl) ? "https://ntfy.sh" : src.Channels.Ntfy.ServerUrl,
+                    Topic = src.Channels?.Ntfy?.Topic ?? "",
+                    AccessToken = src.Channels?.Ntfy?.AccessToken ?? ""
+                },
+                Gotify = new GotifyChannelConfig
+                {
+                    Enabled = src.Channels?.Gotify?.Enabled ?? false,
+                    ServerUrl = src.Channels?.Gotify?.ServerUrl ?? "",
+                    AppToken = src.Channels?.Gotify?.AppToken ?? ""
+                },
+                GenericWebhook = new GenericWebhookChannelConfig
+                {
+                    Enabled = src.Channels?.GenericWebhook?.Enabled ?? false,
+                    Url = src.Channels?.GenericWebhook?.Url ?? "",
+                    AuthHeader = src.Channels?.GenericWebhook?.AuthHeader ?? ""
+                }
             }
         };
     }
@@ -946,6 +1250,11 @@ public class DiscordAlertService : BackgroundService
                     }
                     parsed.SensitiveCommands.Accounts ??= [];
                     parsed.DailyDigest ??= new DailyDigestConfig();
+                    parsed.Channels ??= new NotificationChannelsConfig();
+                    parsed.Channels.Telegram ??= new TelegramChannelConfig();
+                    parsed.Channels.Ntfy ??= new NtfyChannelConfig();
+                    parsed.Channels.Gotify ??= new GotifyChannelConfig();
+                    parsed.Channels.GenericWebhook ??= new GenericWebhookChannelConfig();
                     return parsed;
                 }
             }
