@@ -37,9 +37,6 @@ public class Fail2banDetails
     public bool Fail2banActive { get; set; }
     public int TotalBanned { get; set; }
     public List<Fail2banJailInfo> Jails { get; set; } = [];
-    public bool UfwInstalled { get; set; }
-    public bool UfwActive { get; set; }
-    public List<string> UfwRules { get; set; } = [];
     public string? LastError { get; set; }
 }
 
@@ -121,7 +118,7 @@ public class Fail2banModuleService : BackgroundService
         {
             Id = ModuleId,
             Name = "Linux-Monitor Fail2ban",
-            Description = "Surveillez Fail2ban en temps réel, débannissez une IP en un clic, consultez les règles UFW et recevez des alertes multi-canaux.",
+            Description = "Surveillez Fail2ban en temps réel, débannissez une IP en un clic et recevez des alertes multi-canaux lors d'un ban.",
             Category = "Sécurité",
             Repo = RepoSlug,
             RepoUrl = RepoUrl,
@@ -159,8 +156,6 @@ public class Fail2banModuleService : BackgroundService
             }
         }
 
-        var (ufwInstalled, ufwActive, ufwRules) = await ReadUfwStatusAsync();
-
         Fail2banConfig cfgCopy;
         lock (_lock)
         {
@@ -179,9 +174,6 @@ public class Fail2banModuleService : BackgroundService
             Fail2banActive = f2bActive,
             TotalBanned = jails.Sum(j => j.CurrentlyBanned),
             Jails = jails,
-            UfwInstalled = ufwInstalled,
-            UfwActive = ufwActive,
-            UfwRules = ufwRules,
             LastError = lastError
         };
     }
@@ -463,21 +455,6 @@ public class Fail2banModuleService : BackgroundService
         }
 
         return result;
-    }
-
-    private static async Task<(bool Installed, bool Active, List<string> Rules)> ReadUfwStatusAsync()
-    {
-        if (!CommandExists("ufw")) return (false, false, []);
-        var (exit, output, _) = await RunCmdAsync("ufw", ["status", "numbered"], timeoutSec: 5);
-        if (exit != 0 || string.IsNullOrWhiteSpace(output)) return (true, false, []);
-
-        var lines = output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        var active = lines.Any(l => l.StartsWith("Status: active", StringComparison.OrdinalIgnoreCase));
-        var rules = lines
-            .Where(l => l.StartsWith('[') && l.Contains(']'))
-            .Take(30)
-            .ToList();
-        return (true, active, rules);
     }
 
     private static async Task<bool> IsFail2banActiveAsync()
