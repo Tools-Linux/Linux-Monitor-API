@@ -91,6 +91,7 @@ builder.Services.AddSingleton<UpdateSchedulerModuleService>();
 builder.Services.AddSingleton<DockerMonitorService>();
 builder.Services.AddSingleton<SpeedtestModuleService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<SpeedtestModuleService>());
+builder.Services.AddSingleton<DiskCleanerModuleService>();
 builder.Services.AddSingleton<VersionService>();
 builder.Services.AddSingleton<SelfUpdateService>();
 builder.Services.AddSingleton<AuthService>();
