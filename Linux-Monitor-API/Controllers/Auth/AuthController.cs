@@ -21,14 +21,18 @@ public class AuthController : ControllerBase
     public IActionResult Status()
     {
         var enabled = _auth.IsEnabled;
-        var authenticated = _auth.ValidateRequest(HttpContext);
+        var current = _auth.GetCurrentUser(HttpContext);
+        var authenticated = current != null;
 
         return Ok(new
         {
             enabled,
             authenticated,
             hasPassword = _auth.HasPassword,
-            username = authenticated ? _auth.Username : null
+            username = current?.Username,
+            displayName = current?.DisplayName,
+            role = current?.Role,
+            isPrimaryAdmin = current?.IsPrimaryAdmin ?? false
         });
     }
 
@@ -38,7 +42,7 @@ public class AuthController : ControllerBase
         var clientIp = AuditService.GetClientIp(HttpContext);
         var ua = HttpContext.Request.Headers.UserAgent.ToString();
         var attemptedUser = (req.Username ?? "").Trim();
-        var (ok, rateLimited, message, token) = _auth.Authenticate(attemptedUser, req.Password ?? "", clientIp, ua);
+        var (ok, rateLimited, message, token, user) = _auth.AuthenticateWithUser(attemptedUser, req.Password ?? "", clientIp, ua);
 
         if (rateLimited)
         {
@@ -47,7 +51,7 @@ public class AuthController : ControllerBase
             return StatusCode(StatusCodes.Status429TooManyRequests, new { ok = false, message });
         }
 
-        if (!ok)
+        if (!ok || user == null)
         {
             _audit.Log("auth", "warn", "login_failed", attemptedUser, clientIp,
                 $"Échec de connexion au panel pour l'identifiant « {attemptedUser} ».", success: false);
@@ -57,15 +61,18 @@ public class AuthController : ControllerBase
         if (!string.IsNullOrEmpty(token))
             _auth.SetSessionCookie(HttpContext, token);
 
-        _audit.Log("auth", "info", "login_success", _auth.Username, clientIp,
-            "Connexion réussie au panel Linux-Monitor.", success: true);
+        _audit.Log("auth", "info", "login_success", user.Username, clientIp,
+            $"Connexion réussie au panel Linux-Monitor (grade : {user.Role}).", success: true);
 
         return Ok(new
         {
             ok = true,
             message,
             token,
-            username = _auth.Username
+            username = user.Username,
+            displayName = user.DisplayName,
+            role = user.Role,
+            isPrimaryAdmin = user.IsPrimaryAdmin
         });
     }
 

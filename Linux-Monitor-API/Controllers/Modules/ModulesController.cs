@@ -17,6 +17,7 @@ public class ModulesController : ControllerBase
     private readonly UpdateSchedulerModuleService _systemUpdates;
     private readonly DockerMonitorService _dockerMonitor;
     private readonly SpeedtestModuleService _speedtest;
+    private readonly DiskCleanerModuleService _diskCleaner;
 
     public ModulesController(
         ModulesService modules,
@@ -24,6 +25,7 @@ public class ModulesController : ControllerBase
         UpdateSchedulerModuleService systemUpdates,
         DockerMonitorService dockerMonitor,
         SpeedtestModuleService speedtest,
+        DiskCleanerModuleService diskCleaner,
         AuditService audit,
         AuthService auth)
     {
@@ -32,6 +34,7 @@ public class ModulesController : ControllerBase
         _systemUpdates = systemUpdates;
         _dockerMonitor = dockerMonitor;
         _speedtest = speedtest;
+        _diskCleaner = diskCleaner;
         _audit = audit;
         _auth = auth;
     }
@@ -44,7 +47,46 @@ public class ModulesController : ControllerBase
         modules.Add(await _systemUpdates.GetSummaryAsync(force));
         modules.Add(await _dockerMonitor.GetSummaryAsync(force));
         modules.Add(await _speedtest.GetSummaryAsync(force));
+        modules.Add(await _diskCleaner.GetSummaryAsync(force));
         return Ok(new { modules });
+    }
+
+    [HttpGet("disk-cleaner")]
+    public async Task<IActionResult> GetDiskCleaner([FromQuery] bool force = false)
+    {
+        return Ok(await _diskCleaner.GetDetailsAsync(force));
+    }
+
+    [HttpPost("disk-cleaner/install")]
+    public IActionResult InstallDiskCleaner()
+    {
+        var (ok, message) = _diskCleaner.TriggerInstallOrUpdate(update: false);
+        _audit.Log("modules", ok ? "info" : "warn", "disk_cleaner_install", AuditService.GetActor(HttpContext, _auth), AuditService.GetClientIp(HttpContext), message, ok);
+        return ok ? Ok(new { ok = true, message }) : Conflict(new { ok = false, message });
+    }
+
+    [HttpPost("disk-cleaner/update")]
+    public IActionResult UpdateDiskCleaner()
+    {
+        var (ok, message) = _diskCleaner.TriggerInstallOrUpdate(update: true);
+        _audit.Log("modules", ok ? "info" : "warn", "disk_cleaner_update", AuditService.GetActor(HttpContext, _auth), AuditService.GetClientIp(HttpContext), message, ok);
+        return ok ? Ok(new { ok = true, message }) : Conflict(new { ok = false, message });
+    }
+
+    [HttpPost("disk-cleaner/uninstall")]
+    public IActionResult UninstallDiskCleaner()
+    {
+        var (ok, message) = _diskCleaner.TriggerUninstall();
+        _audit.Log("modules", ok ? "warn" : "info", "disk_cleaner_uninstall", AuditService.GetActor(HttpContext, _auth), AuditService.GetClientIp(HttpContext), message, ok);
+        return ok ? Ok(new { ok = true, message }) : Conflict(new { ok = false, message });
+    }
+
+    [HttpPost("disk-cleaner/clean")]
+    public async Task<IActionResult> RunDiskCleaner([FromBody] DiskCleanerRunRequest req, CancellationToken ct)
+    {
+        var (ok, message, result) = await _diskCleaner.CleanTargetsAsync(req, ct);
+        _audit.Log("modules", ok ? "info" : "warn", "disk_cleaner_run", AuditService.GetActor(HttpContext, _auth), AuditService.GetClientIp(HttpContext), message, ok);
+        return ok ? Ok(new { ok = true, message, result }) : BadRequest(new { ok = false, message });
     }
 
     [HttpGet("speedtest")]

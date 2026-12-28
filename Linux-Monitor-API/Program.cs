@@ -5,6 +5,7 @@ using Linux_Monitor_API.Services.Auth;
 using Linux_Monitor_API.Services.CPU;
 using Linux_Monitor_API.Services.Database;
 using Linux_Monitor_API.Services.Disk;
+using Linux_Monitor_API.Services.Firewall;
 using Linux_Monitor_API.Services.History;
 using Linux_Monitor_API.Services.Information;
 using Linux_Monitor_API.Services.Maintenance;
@@ -77,6 +78,7 @@ builder.Services.AddSingleton<CpuServices>();
 builder.Services.AddSingleton<MemoryServices>();
 builder.Services.AddSingleton<DiskServices>();
 builder.Services.AddSingleton<NetworkServices>();
+builder.Services.AddSingleton<FirewallService>();
 builder.Services.AddSingleton<InformationServices>();
 builder.Services.AddSingleton<LogsServices>();
 builder.Services.AddSingleton<AccountsServices>();
@@ -89,6 +91,7 @@ builder.Services.AddSingleton<UpdateSchedulerModuleService>();
 builder.Services.AddSingleton<DockerMonitorService>();
 builder.Services.AddSingleton<SpeedtestModuleService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<SpeedtestModuleService>());
+builder.Services.AddSingleton<DiskCleanerModuleService>();
 builder.Services.AddSingleton<VersionService>();
 builder.Services.AddSingleton<SelfUpdateService>();
 builder.Services.AddSingleton<AuthService>();
@@ -328,7 +331,21 @@ app.Use(async (context, next) =>
         }
     }
     
-    var isMasterAuthenticated = (hasPassword && auth.ValidateRequest(context)) || (!hasPassword && setupUnlocked);
+    var currentPanelUser = hasPassword ? auth.GetCurrentUser(context) : null;
+    if (isProtectedRoute && currentPanelUser != null)
+    {
+        var (allowed, denyReason) = AuthService.CheckRoutePermission(currentPanelUser.Role, context.Request.Method, path);
+        if (!allowed)
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            context.Response.ContentType = "application/json";
+            var safeMsg = System.Text.Json.JsonSerializer.Serialize(denyReason ?? "Accès refusé pour votre grade.");
+            await context.Response.WriteAsync($"{{\"ok\":false,\"message\":{safeMsg}}}");
+            return;
+        }
+    }
+
+    var isMasterAuthenticated = (hasPassword && currentPanelUser != null) || (!hasPassword && setupUnlocked);
     if (isMasterAuthenticated)
     {
         var proxyNodes = context.RequestServices.GetRequiredService<NodesService>();

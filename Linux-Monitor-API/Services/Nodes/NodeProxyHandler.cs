@@ -13,6 +13,7 @@ public static class NodeProxyHandler
 {
     public static bool IsMasterOnlyPath(PathString path) =>
         path.StartsWithSegments("/api/auth", StringComparison.OrdinalIgnoreCase) ||
+        path.StartsWithSegments("/api/admin", StringComparison.OrdinalIgnoreCase) ||
         path.StartsWithSegments("/api/setup", StringComparison.OrdinalIgnoreCase) ||
         path.StartsWithSegments("/api/nodes", StringComparison.OrdinalIgnoreCase);
 

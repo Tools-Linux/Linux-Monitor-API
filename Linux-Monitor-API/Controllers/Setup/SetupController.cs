@@ -66,6 +66,8 @@ public class SetupController : ControllerBase
     private readonly BackupRestoreService _backupRestore;
     private readonly UpdateSchedulerModuleService _systemUpdates;
     private readonly DockerMonitorService _dockerMonitor;
+    private readonly SpeedtestModuleService _speedtest;
+    private readonly DiskCleanerModuleService _diskCleaner;
     private readonly InformationServices _info;
     private readonly AuditService _audit;
     private readonly VersionService _version;
@@ -79,6 +81,8 @@ public class SetupController : ControllerBase
         BackupRestoreService backupRestore,
         UpdateSchedulerModuleService systemUpdates,
         DockerMonitorService dockerMonitor,
+        SpeedtestModuleService speedtest,
+        DiskCleanerModuleService diskCleaner,
         InformationServices info,
         AuditService audit,
         VersionService version)
@@ -91,6 +95,8 @@ public class SetupController : ControllerBase
         _backupRestore = backupRestore;
         _systemUpdates = systemUpdates;
         _dockerMonitor = dockerMonitor;
+        _speedtest = speedtest;
+        _diskCleaner = diskCleaner;
         _info = info;
         _audit = audit;
         _version = version;
@@ -115,6 +121,8 @@ public class SetupController : ControllerBase
         var backupSummary = await _backupRestore.GetSummaryAsync(forceRefresh: false);
         var updatesSummary = await _systemUpdates.GetSummaryAsync(forceRefresh: false);
         var dockerSummary = await _dockerMonitor.GetSummaryAsync(forceRefresh: false);
+        var speedtestSummary = await _speedtest.GetSummaryAsync(forceRefresh: false);
+        var cleanerSummary = await _diskCleaner.GetSummaryAsync(forceRefresh: false);
 
         var availableModules = new[]
         {
@@ -153,6 +161,24 @@ public class SetupController : ControllerBase
                 category = dockerSummary.Category,
                 repo = dockerSummary.Repo,
                 installed = dockerSummary.Installed
+            },
+            new
+            {
+                id = speedtestSummary.Id,
+                name = speedtestSummary.Name,
+                description = speedtestSummary.Description,
+                category = speedtestSummary.Category,
+                repo = speedtestSummary.Repo,
+                installed = speedtestSummary.Installed
+            },
+            new
+            {
+                id = cleanerSummary.Id,
+                name = cleanerSummary.Name,
+                description = cleanerSummary.Description,
+                category = cleanerSummary.Category,
+                repo = cleanerSummary.Repo,
+                installed = cleanerSummary.Installed
             }
         };
 
@@ -367,6 +393,20 @@ public class SetupController : ControllerBase
             var (ok, msg) = _dockerMonitor.TriggerInstallOrUpdate(update: false);
             if (ok) startedModules.Add("docker-monitor");
             moduleMessages.Add($"Docker : {msg}");
+        }
+
+        if (requestedModules.Contains("speedtest"))
+        {
+            var (ok, msg) = _speedtest.TriggerInstallOrUpdate(update: false);
+            if (ok) startedModules.Add("speedtest");
+            moduleMessages.Add($"Speedtest : {msg}");
+        }
+
+        if (requestedModules.Contains("disk-cleaner"))
+        {
+            var (ok, msg) = _diskCleaner.TriggerInstallOrUpdate(update: false);
+            if (ok) startedModules.Add("disk-cleaner");
+            moduleMessages.Add($"Cleaner : {msg}");
         }
 
         var moduleMsg = moduleMessages.Count > 0 ? string.Join(" | ", moduleMessages) : null;

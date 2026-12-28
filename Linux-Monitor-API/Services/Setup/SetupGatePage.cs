@@ -1,10 +1,12 @@
 using System.Net;
+using System.Text;
 
 namespace Linux_Monitor_API.Services.Setup;
 
 /// <summary>
 /// Page autonome affichée à la place du Dashboard tant qu'aucun mot de passe n'existe.
-/// Elle demande le code d'installation, sans JavaScript ni fichier externe.
+/// Elle demande le code d'installation, sans JavaScript ni fichier externe,
+/// alignée sur le design AccessCard du Dashboard.
 /// </summary>
 public static class SetupGatePage
 {
@@ -31,6 +33,17 @@ public static class SetupGatePage
         return response.WriteAsync(Render(setupCode.ShowCommand, createAccount, error, username));
     }
 
+    private static string BuildSkylineBars()
+    {
+        var sb = new StringBuilder();
+        for (var i = 0; i < 48; i++)
+        {
+            var h = (int)Math.Round(44 + 24 * Math.Sin(i * 0.31 + 0.6) + 15 * Math.Sin(i * 0.83 + 2) + 9 * Math.Sin(i * 2.1));
+            sb.Append($"<div class=\"bar\" style=\"height:{h}%\"></div>");
+        }
+        return sb.ToString();
+    }
+
     private static string Render(string showCommand, bool createAccount, string? error, string? username)
     {
         var title = createAccount ? "Créez votre mot de passe" : "Code d'installation";
@@ -42,13 +55,16 @@ public static class SetupGatePage
                   <label>Nom d'utilisateur
                     <input name="username" value="{WebUtility.HtmlEncode(username ?? "admin")}" minlength="2" maxlength="64" autocomplete="username" required>
                   </label>
-                  <label>Mot de passe (8 caractères minimum)
+                  <label>Mot de passe
+                    <span class="hint">8 caractères au minimum</span>
                     <input name="password" type="password" minlength="8" autocomplete="new-password" required>
                   </label>
                   <label>Confirmez le mot de passe
                     <input name="passwordConfirm" type="password" minlength="8" autocomplete="new-password" required>
                   </label>
             """;
+
+        var skyline = BuildSkylineBars();
 
         return $$"""
             <!doctype html>
@@ -59,34 +75,208 @@ public static class SetupGatePage
               <meta name="robots" content="noindex, nofollow">
               <title>{{title}} — Linux-Monitor</title>
               <style>
-                :root { color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, sans-serif; background: #070b14; color: #e5e7eb; }
+                :root {
+                  color-scheme: dark;
+                  --plane: #0b0c0e;
+                  --well: #0d0e10;
+                  --sheet: #131417;
+                  --line: #24262b;
+                  --line-strong: #383b42;
+                  --fg: #f2f3f5;
+                  --fg-2: #abafb9;
+                  --fg-3: #888d98;
+                  --crit-bg: rgba(242, 84, 91, .14);
+                  --crit-bd: rgba(242, 84, 91, .4);
+                  --crit-ink: #ff9ea2;
+                }
                 * { box-sizing: border-box; }
-                body { min-height: 100vh; margin: 0; display: grid; place-items: center; padding: 24px; }
-                main { width: min(100%, 460px); padding: 36px; border: 1px solid #1c2740; border-radius: 20px; background: #0b1220; }
-                h1 { margin: 0 0 12px; color: #fff; font-size: 26px; letter-spacing: -.02em; }
-                p { margin: 0 0 14px; color: #a3adc4; font-size: 15px; line-height: 1.6; }
-                code { display: block; margin-bottom: 24px; padding: 12px 14px; border: 1px solid #27334f; border-radius: 10px; background: #070b14; color: #e5e7eb; font: 13px/1.5 ui-monospace, monospace; overflow-wrap: anywhere; user-select: all; }
-                label { display: block; margin-bottom: 16px; color: #cbd5e1; font-size: 14px; }
-                input { display: block; width: 100%; margin-top: 6px; padding: 11px 12px; border: 1px solid #3a4866; border-radius: 10px; background: #070b14; color: #fff; font: 16px/1.4 inherit; font-family: inherit; }
-                button { width: 100%; margin-top: 4px; padding: 12px; border: 0; border-radius: 10px; background: #34d399; color: #052e1f; font: 600 15px/1.4 inherit; font-family: inherit; cursor: pointer; }
-                input:focus-visible, button:focus-visible { outline: 2px solid #6ee7b7; outline-offset: 2px; }
-                .error { padding: 10px 12px; border-radius: 10px; background: #7f1d1d; color: #fee2e2; }
+                html, body { height: 100%; margin: 0; }
+                body {
+                  position: relative;
+                  isolation: isolate;
+                  min-height: 100dvh;
+                  display: flex;
+                  flex-direction: column;
+                  align-items: center;
+                  justify-content: center;
+                  padding: 40px 16px;
+                  background: var(--plane);
+                  color: var(--fg);
+                  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+                  -webkit-font-smoothing: antialiased;
+                  overflow-x: hidden;
+                }
+                .skyline {
+                  position: fixed;
+                  inset: auto 0 0 0;
+                  z-index: -1;
+                  height: 44vh;
+                  display: flex;
+                  align-items: flex-end;
+                  gap: 6px;
+                  padding: 0 6px;
+                  pointer-events: none;
+                  opacity: .75;
+                }
+                .bar {
+                  flex: 1;
+                  min-width: 0;
+                  background: repeating-linear-gradient(to top, var(--line) 0 4px, transparent 4px 7px);
+                }
+                main {
+                  width: 100%;
+                  max-width: 25rem;
+                  border: 1px solid var(--line-strong);
+                  border-radius: 16px;
+                  background: var(--sheet);
+                  box-shadow: 0 24px 60px rgba(0, 0, 0, .55);
+                  overflow: hidden;
+                }
+                .body { padding: 28px 30px 26px; }
+                .brand {
+                  display: inline-flex;
+                  align-items: center;
+                  gap: 10px;
+                  font-weight: 600;
+                  font-size: 14px;
+                  color: var(--fg);
+                  letter-spacing: -.01em;
+                }
+                .badge {
+                  width: 34px;
+                  height: 34px;
+                  border-radius: 10px;
+                  border: 1px solid var(--line-strong);
+                  background: var(--well);
+                  display: grid;
+                  place-items: center;
+                  color: #ff8c00;
+                  font-weight: 700;
+                  font-size: 15px;
+                  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                }
+                h1 {
+                  margin: 18px 0 6px;
+                  font-size: 24px;
+                  font-weight: 600;
+                  letter-spacing: -.02em;
+                  line-height: 1.2;
+                }
+                .sub {
+                  margin: 0 0 22px;
+                  color: var(--fg-2);
+                  font-size: 15px;
+                  line-height: 1.5;
+                }
+                .desc {
+                  margin: 0 0 10px;
+                  color: var(--fg-2);
+                  font-size: 14px;
+                  line-height: 1.5;
+                }
+                code {
+                  display: block;
+                  margin: 0 0 22px;
+                  padding: 12px 14px;
+                  border: 1px solid var(--line);
+                  border-radius: 10px;
+                  background: var(--well);
+                  color: var(--fg);
+                  font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+                  overflow-wrap: anywhere;
+                  user-select: all;
+                }
+                form { display: flex; flex-direction: column; gap: 16px; }
+                label {
+                  display: block;
+                  color: var(--fg);
+                  font-size: 14px;
+                  font-weight: 500;
+                }
+                .hint {
+                  display: block;
+                  margin-top: 2px;
+                  color: var(--fg-3);
+                  font-size: 12px;
+                  font-weight: 400;
+                }
+                input {
+                  display: block;
+                  width: 100%;
+                  height: 38px;
+                  margin-top: 6px;
+                  padding: 0 12px;
+                  border: 1px solid var(--line-strong);
+                  border-radius: 8px;
+                  background: var(--well);
+                  color: var(--fg);
+                  font: 15px/1.4 inherit;
+                  transition: border-color .15s ease;
+                }
+                input[name="code"] {
+                  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+                  letter-spacing: .04em;
+                }
+                input:hover { border-color: rgba(136, 141, 152, .65); }
+                input:focus-visible {
+                  outline: none;
+                  border-color: var(--fg-2);
+                  box-shadow: 0 0 0 2px rgba(242, 243, 245, .15);
+                }
+                button {
+                  width: 100%;
+                  height: 40px;
+                  margin-top: 4px;
+                  border: 0;
+                  border-radius: 8px;
+                  background: var(--fg);
+                  color: var(--plane);
+                  font: 600 14px/1 inherit;
+                  cursor: pointer;
+                  transition: opacity .15s ease;
+                }
+                button:hover { opacity: .9; }
+                button:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
+                .error {
+                  margin: 0 0 16px;
+                  padding: 10px 12px;
+                  border: 1px solid var(--crit-bd);
+                  border-radius: 8px;
+                  background: var(--crit-bg);
+                  color: var(--crit-ink);
+                  font-size: 13px;
+                  line-height: 1.45;
+                }
+                footer {
+                  border-top: 1px solid var(--line);
+                  padding: 12px 30px;
+                  color: var(--fg-3);
+                  font-size: 12px;
+                }
               </style>
             </head>
             <body>
+              <div class="skyline" aria-hidden="true">{{skyline}}</div>
               <main>
-                <h1>{{title}}</h1>
-                <p>{{intro}}</p>
-                <p>Pour prouver que vous avez accès au serveur, lancez-y cette commande et recopiez le code affiché :</p>
-                <code>{{WebUtility.HtmlEncode(showCommand)}}</code>
-                {{errorBlock}}
-                <form method="post" action="/api/setup/unlock">
-                  <label>Code d'installation
-                    <input name="code" placeholder="XXXX-XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false" required autofocus>
-                  </label>
+                <div class="body">
+                  <div class="brand">
+                    <span class="badge">TL</span>
+                    <span>Linux-Monitor</span>
+                  </div>
+                  <h1>{{title}}</h1>
+                  <p class="sub">{{intro}}</p>
+                  <p class="desc">Lancez cette commande sur le serveur, puis recopiez le code affiché :</p>
+                  <code>{{WebUtility.HtmlEncode(showCommand)}}</code>
+                  {{errorBlock}}
+                  <form method="post" action="/api/setup/unlock">
+                    <label>Code d'installation
+                      <input name="code" placeholder="XXXX-XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false" required autofocus>
+                    </label>
             {{accountFields}}
-                  <button type="submit">{{(createAccount ? "Créer le mot de passe" : "Ouvrir l'assistant")}}</button>
-                </form>
+                    <button type="submit">{{(createAccount ? "Créer le mot de passe" : "Ouvrir l'assistant")}}</button>
+                  </form>
+                </div>
+                <footer>Tools-Linux · Accès protégé par code d'installation</footer>
               </main>
             </body>
             </html>

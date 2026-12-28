@@ -37,6 +37,77 @@ public class RevokeAllSessionsRequest
     public bool KeepCurrent { get; set; } = false;
 }
 
+public static class PanelRoles
+{
+    public const string Admin = "admin";
+    public const string Operator = "operator";
+    public const string Viewer = "viewer";
+
+    public static string Normalize(string? role)
+    {
+        var r = (role ?? "").Trim().ToLowerInvariant();
+        return r switch
+        {
+            Admin => Admin,
+            Operator => Operator,
+            Viewer => Viewer,
+            _ => Viewer
+        };
+    }
+
+    public static bool IsValid(string? role)
+    {
+        var r = (role ?? "").Trim().ToLowerInvariant();
+        return r is Admin or Operator or Viewer;
+    }
+
+    public static string LabelFr(string role) => Normalize(role) switch
+    {
+        Admin => "Administrateur",
+        Operator => "Opérateur",
+        _ => "Lecteur"
+    };
+}
+
+public class AuthenticatedUser
+{
+    public string Username { get; set; } = "";
+    public string DisplayName { get; set; } = "";
+    public string Role { get; set; } = PanelRoles.Admin;
+    public bool IsPrimaryAdmin { get; set; }
+    public string? Sid { get; set; }
+}
+
+public class PanelUserInfo
+{
+    public long Id { get; set; }
+    public string Username { get; set; } = "";
+    public string DisplayName { get; set; } = "";
+    public string Role { get; set; } = PanelRoles.Viewer;
+    public bool Enabled { get; set; } = true;
+    public bool IsPrimaryAdmin { get; set; }
+    public string CreatedAt { get; set; } = "";
+    public string CreatedBy { get; set; } = "";
+    public string? LastLoginAt { get; set; }
+    public int ActiveSessions { get; set; }
+}
+
+public class CreatePanelUserRequest
+{
+    public string Username { get; set; } = "";
+    public string? DisplayName { get; set; }
+    public string Role { get; set; } = PanelRoles.Viewer;
+    public string Password { get; set; } = "";
+}
+
+public class UpdatePanelUserRequest
+{
+    public string? DisplayName { get; set; }
+    public string? Role { get; set; }
+    public bool? Enabled { get; set; }
+    public string? Password { get; set; }
+}
+
 public class PanelSessionInfo
 {
     public string Sid { get; set; } = "";
@@ -167,7 +238,7 @@ public class AuthService
             if (hasNewPassword)
                 RevokeAllSessionsInDb();
 
-            var token = IssueSessionTokenLocked(username, clientIp ?? "panel", userAgent ?? "Navigateur");
+            var token = IssueSessionTokenLocked(username, PanelRoles.Admin, clientIp ?? "panel", userAgent ?? "Navigateur");
             return (true, "Page de connexion activée.", token);
         }
     }
@@ -178,31 +249,75 @@ public class AuthService
         string clientIp,
         string? userAgent = null)
     {
+        var (ok, rl, msg, token, _) = AuthenticateWithUser(username, password, clientIp, userAgent);
+        return (ok, rl, msg, token);
+    }
+
+    public (bool Ok, bool RateLimited, string Message, string? Token, AuthenticatedUser? User) AuthenticateWithUser(
+        string username,
+        string password,
+        string clientIp,
+        string? userAgent = null)
+    {
         lock (_lock)
         {
             // Vérifié sous le verrou : sinon une rafale de requêtes simultanées passerait avant le blocage
             var (locked, remaining) = CheckRateLimit(clientIp);
             if (locked)
-                return (false, true, $"Trop de tentatives échouées. Réessayez dans {remaining}s.", null);
+                return (false, true, $"Trop de tentatives échouées. Réessayez dans {remaining}s.", null, null);
 
             if (_configError != null)
-                return (false, false, _configError, null);
+                return (false, false, _configError, null, null);
 
             if (string.IsNullOrEmpty(_config.PasswordHash))
-                return (false, false, "Aucun mot de passe n'est encore défini : terminez d'abord l'installation.", null);
+                return (false, false, "Aucun mot de passe n'est encore défini : terminez d'abord l'installation.", null, null);
 
-            var validUser = string.Equals(username.Trim(), _config.Username, StringComparison.Ordinal);
-            var validPass = VerifyPasswordLocked(password);
+            var cleanUser = (username ?? "").Trim();
 
-            if (!validUser || !validPass)
+            // 1. Compte administrateur principal (auth.json)
+            if (string.Equals(cleanUser, _config.Username, StringComparison.Ordinal))
+            {
+                if (!VerifyPasswordLocked(password))
+                {
+                    RecordFailedAttempt(clientIp);
+                    return (false, false, "Identifiant ou mot de passe incorrect.", null, null);
+                }
+
+                _attempts.TryRemove(RateLimitKey(clientIp), out _);
+                var token = IssueSessionTokenLocked(_config.Username, PanelRoles.Admin, clientIp, userAgent ?? "");
+                var user = new AuthenticatedUser
+                {
+                    Username = _config.Username,
+                    DisplayName = _config.Username,
+                    Role = PanelRoles.Admin,
+                    IsPrimaryAdmin = true
+                };
+                return (true, false, "Connexion réussie.", token, user);
+            }
+
+            // 2. Comptes multi-utilisateurs stockés dans SQLite (indépendants des comptes Linux)
+            var dbUser = FindSecondaryUserByUsername(cleanUser);
+            if (dbUser == null || !dbUser.Value.Enabled || !VerifyPasswordHash(password, dbUser.Value.Hash, dbUser.Value.Salt))
             {
                 RecordFailedAttempt(clientIp);
-                return (false, false, "Identifiant ou mot de passe incorrect.", null);
+                var msg = dbUser != null && !dbUser.Value.Enabled
+                    ? "Ce compte a été désactivé par un administrateur."
+                    : "Identifiant ou mot de passe incorrect.";
+                return (false, false, msg, null, null);
             }
 
             _attempts.TryRemove(RateLimitKey(clientIp), out _);
-            var token = IssueSessionTokenLocked(_config.Username, clientIp, userAgent ?? "");
-            return (true, false, "Connexion réussie.", token);
+            TouchUserLastLogin(dbUser.Value.Id);
+            var secondaryRole = PanelRoles.Normalize(dbUser.Value.Role);
+            var secondaryToken = IssueSessionTokenLocked(dbUser.Value.Username, secondaryRole, clientIp, userAgent ?? "");
+            var authUser = new AuthenticatedUser
+            {
+                Username = dbUser.Value.Username,
+                DisplayName = string.IsNullOrWhiteSpace(dbUser.Value.DisplayName) ? dbUser.Value.Username : dbUser.Value.DisplayName,
+                Role = secondaryRole,
+                IsPrimaryAdmin = false
+            };
+            return (true, false, "Connexion réussie.", secondaryToken, authUser);
         }
     }
 
@@ -229,16 +344,26 @@ public class AuthService
         }
     }
 
-    private bool VerifyPasswordLocked(string password)
+    private bool VerifyPasswordLocked(string password) =>
+        VerifyPasswordHash(password, _config.PasswordHash, _config.PasswordSalt);
+
+    private static bool VerifyPasswordHash(string password, string storedHash, string storedSalt)
     {
-        if (string.IsNullOrEmpty(_config.PasswordHash) || string.IsNullOrEmpty(_config.PasswordSalt))
+        if (string.IsNullOrEmpty(storedHash) || string.IsNullOrEmpty(storedSalt))
             return false;
 
-        var saltBytes = Convert.FromBase64String(_config.PasswordSalt);
-        var candidateHash = HashPassword(password, saltBytes);
-        var expectedBytes = Convert.FromBase64String(_config.PasswordHash);
-        var actualBytes = Convert.FromBase64String(candidateHash);
-        return CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes);
+        try
+        {
+            var saltBytes = Convert.FromBase64String(storedSalt);
+            var candidateHash = HashPassword(password, saltBytes);
+            var expectedBytes = Convert.FromBase64String(storedHash);
+            var actualBytes = Convert.FromBase64String(candidateHash);
+            return CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>Un client IPv6 dispose d'un /64 entier : on bloque ce préfixe, pas une seule adresse.</summary>
@@ -261,32 +386,28 @@ public class AuthService
             });
     }
 
-    public bool ValidateRequest(HttpContext context)
+    public bool ValidateRequest(HttpContext context) => GetCurrentUser(context) != null;
+
+    public AuthenticatedUser? GetCurrentUser(HttpContext context)
     {
-        if (!IsEnabled) return false;
+        if (!IsEnabled) return null;
 
-        var token = ExtractTokenFromContext(context);
-        if (string.IsNullOrWhiteSpace(token)) return false;
-
-        var (valid, sid) = ValidateTokenWithSid(token);
-        if (!valid) return false;
-
-        if (!string.IsNullOrEmpty(sid))
-        {
-            if (IsSessionRevoked(sid)) return false;
-            TouchSessionLastSeen(sid, AuditService.GetClientIp(context));
-        }
-
-        return true;
-    }
-
-    public string? GetCurrentSessionId(HttpContext context)
-    {
         var token = ExtractTokenFromContext(context);
         if (string.IsNullOrWhiteSpace(token)) return null;
-        var (valid, sid) = ValidateTokenWithSid(token);
-        return valid ? sid : null;
+
+        var user = ValidateTokenUser(token);
+        if (user == null) return null;
+
+        if (!string.IsNullOrEmpty(user.Sid))
+        {
+            if (IsSessionRevoked(user.Sid)) return null;
+            TouchSessionLastSeen(user.Sid, AuditService.GetClientIp(context));
+        }
+
+        return user;
     }
+
+    public string? GetCurrentSessionId(HttpContext context) => GetCurrentUser(context)?.Sid;
 
     public List<PanelSessionInfo> GetActiveSessions(HttpContext context)
     {
@@ -374,7 +495,10 @@ ORDER BY last_seen DESC;";
             {
                 var ip = AuditService.GetClientIp(context);
                 var ua = context.Request.Headers.UserAgent.ToString();
-                newToken = IssueSessionTokenLocked(_config.Username, ip, ua);
+                var current = GetCurrentUser(context);
+                var targetUser = current?.Username ?? _config.Username;
+                var targetRole = current?.Role ?? PanelRoles.Admin;
+                newToken = IssueSessionTokenLocked(targetUser, targetRole, ip, ua);
                 SetSessionCookie(context, newToken);
             }
             else
@@ -418,48 +542,73 @@ ORDER BY last_seen DESC;";
         return null;
     }
 
-    public bool ValidateToken(string token) => ValidateTokenWithSid(token).Valid;
+    public bool ValidateToken(string token) => ValidateTokenUser(token) != null;
 
-    private (bool Valid, string? Sid) ValidateTokenWithSid(string token)
+    private AuthenticatedUser? ValidateTokenUser(string token)
     {
         try
         {
             var parts = token.Split('.');
-            if (parts.Length != 2) return (false, null);
+            if (parts.Length != 2) return null;
 
             var payloadBytes = Base64UrlDecode(parts[0]);
             var sigBytes = Base64UrlDecode(parts[1]);
 
             string secret;
-            string expectedUser;
+            string primaryUser;
             lock (_lock)
             {
                 secret = _config.SessionSecret;
-                expectedUser = _config.Username;
+                primaryUser = _config.Username;
             }
 
-            if (string.IsNullOrEmpty(secret)) return (false, null);
+            if (string.IsNullOrEmpty(secret)) return null;
 
             using var hmac = new HMACSHA256(Convert.FromBase64String(secret));
             var computed = hmac.ComputeHash(payloadBytes);
             if (!CryptographicOperations.FixedTimeEquals(computed, sigBytes))
-                return (false, null);
+                return null;
 
             var payload = Encoding.UTF8.GetString(payloadBytes);
             var segs = payload.Split('|');
-            if (segs.Length < 2 || segs.Length > 3) return (false, null);
+            if (segs.Length < 2 || segs.Length > 4) return null;
 
             var user = segs[0];
-            if (!long.TryParse(segs[1], out var expUnix)) return (false, null);
-            if (!string.Equals(user, expectedUser, StringComparison.Ordinal)) return (false, null);
-            if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() >= expUnix) return (false, null);
+            if (!long.TryParse(segs[1], out var expUnix)) return null;
+            if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() >= expUnix) return null;
 
-            var sid = segs.Length == 3 ? segs[2] : null;
-            return (true, sid);
+            var sid = segs.Length >= 3 ? segs[2] : null;
+
+            // 1. Compte administrateur principal (auth.json)
+            if (string.Equals(user, primaryUser, StringComparison.Ordinal))
+            {
+                return new AuthenticatedUser
+                {
+                    Username = primaryUser,
+                    DisplayName = primaryUser,
+                    Role = PanelRoles.Admin,
+                    IsPrimaryAdmin = true,
+                    Sid = sid
+                };
+            }
+
+            // 2. Compte secondaire SQLite : vérifie qu'il existe toujours et est actif
+            var dbUser = FindSecondaryUserByUsername(user);
+            if (dbUser == null || !dbUser.Value.Enabled)
+                return null;
+
+            return new AuthenticatedUser
+            {
+                Username = dbUser.Value.Username,
+                DisplayName = string.IsNullOrWhiteSpace(dbUser.Value.DisplayName) ? dbUser.Value.Username : dbUser.Value.DisplayName,
+                Role = PanelRoles.Normalize(dbUser.Value.Role),
+                IsPrimaryAdmin = false,
+                Sid = sid
+            };
         }
         catch
         {
-            return (false, null);
+            return null;
         }
     }
 
@@ -487,7 +636,7 @@ ORDER BY last_seen DESC;";
         context.Response.Cookies.Delete(SessionCookieName, new CookieOptions { Path = "/" });
     }
 
-    private string IssueSessionTokenLocked(string username, string ip, string userAgent)
+    private string IssueSessionTokenLocked(string username, string role, string ip, string userAgent)
     {
         if (string.IsNullOrEmpty(_config.SessionSecret))
             _config.SessionSecret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
@@ -498,11 +647,391 @@ ORDER BY last_seen DESC;";
 
         RecordSessionInDb(sid, username, ip, userAgent, now, exp);
 
-        var payloadBytes = Encoding.UTF8.GetBytes($"{username}|{exp}|{sid}");
+        var payloadBytes = Encoding.UTF8.GetBytes($"{username}|{exp}|{sid}|{PanelRoles.Normalize(role)}");
         using var hmac = new HMACSHA256(Convert.FromBase64String(_config.SessionSecret));
         var sigBytes = hmac.ComputeHash(payloadBytes);
 
         return $"{Base64UrlEncode(payloadBytes)}.{Base64UrlEncode(sigBytes)}";
+    }
+
+    // ─── Multi-utilisateurs SQLite & RBAC ─────────────────────────────────────
+
+    public static (bool Allowed, string? Reason) CheckRoutePermission(string role, string method, PathString path)
+    {
+        var normalized = PanelRoles.Normalize(role);
+        if (normalized == PanelRoles.Admin)
+            return (true, null);
+
+        var p = (path.Value ?? "").ToLowerInvariant();
+        var isRead = HttpMethods.IsGet(method) || HttpMethods.IsHead(method) || HttpMethods.IsOptions(method);
+
+        // Toujours autoriser les routes d'auth courante / logout / status
+        if (p == "/api/auth/status" || p == "/api/auth/logout")
+            return (true, null);
+
+        // Espace Administration strictement réservé aux Administrateurs
+        if (p.StartsWith("/api/admin"))
+            return (false, "Accès réservé aux Administrateurs.");
+
+        // Grade Lecteur (Viewer) : lecture seule stricte
+        if (normalized == PanelRoles.Viewer)
+        {
+            if (isRead || p.StartsWith("/ws/"))
+            {
+                if (p.StartsWith("/api/auth/sessions"))
+                    return (false, "Seuls les Administrateurs peuvent consulter les sessions actives.");
+                return (true, null);
+            }
+            return (false, "Votre grade (Lecteur) est en lecture seule : cette action n'est pas autorisée.");
+        }
+
+        // Grade Opérateur : exploitation courante autorisée, actions sensibles réservées aux Administrateurs
+        if (normalized == PanelRoles.Operator)
+        {
+            if (p.StartsWith("/api/auth/config") || p.StartsWith("/api/auth/sessions"))
+                return (false, "Seuls les Administrateurs peuvent modifier la sécurité ou les sessions.");
+
+            if (p.StartsWith("/api/system/power"))
+                return (false, "Seuls les Administrateurs peuvent redémarrer ou éteindre le serveur.");
+
+            if (p.StartsWith("/api/version/update") && !isRead)
+                return (false, "Seuls les Administrateurs peuvent lancer une mise à jour de Linux-Monitor.");
+
+            if (p.StartsWith("/api/alerts/config") && !isRead)
+                return (false, "Seuls les Administrateurs peuvent modifier la configuration des alertes Discord.");
+
+            if (p.StartsWith("/api/firewall") && !isRead)
+                return (false, "Seuls les Administrateurs peuvent modifier les règles du pare-feu.");
+
+            if (p.StartsWith("/api/nodes") && !isRead)
+                return (false, "Seuls les Administrateurs peuvent gérer les serveurs / Nodes.");
+
+            if (p.StartsWith("/api/modules/") && !isRead &&
+                (p.EndsWith("/install") || p.EndsWith("/update") || p.EndsWith("/uninstall")))
+                return (false, "Seuls les Administrateurs peuvent installer, mettre à jour ou supprimer un module.");
+
+            return (true, null);
+        }
+
+        return (false, "Accès refusé.");
+    }
+
+    private (long Id, string Username, string DisplayName, string Role, string Hash, string Salt, bool Enabled)?
+        FindSecondaryUserByUsername(string username)
+    {
+        if (string.IsNullOrWhiteSpace(username)) return null;
+        try
+        {
+            using var conn = _db.OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
+SELECT id, username, display_name, role, password_hash, password_salt, enabled
+FROM panel_users
+WHERE username = $u COLLATE NOCASE
+LIMIT 1;";
+            cmd.Parameters.AddWithValue("$u", username.Trim());
+            using var r = cmd.ExecuteReader();
+            if (!r.Read()) return null;
+            return (
+                r.GetInt64(0),
+                r.GetString(1),
+                r.GetString(2),
+                r.GetString(3),
+                r.GetString(4),
+                r.GetString(5),
+                r.GetInt32(6) == 1
+            );
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void TouchUserLastLogin(long userId)
+    {
+        try
+        {
+            using var conn = _db.OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE panel_users SET last_login_at = $now WHERE id = $id;";
+            cmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            cmd.Parameters.AddWithValue("$id", userId);
+            cmd.ExecuteNonQuery();
+        }
+        catch { }
+    }
+
+    public List<PanelUserInfo> ListUsers()
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var sessionCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            using var conn = _db.OpenConnection();
+            using var scmd = conn.CreateCommand();
+            scmd.CommandText = @"
+SELECT username, COUNT(*) FROM panel_sessions
+WHERE revoked = 0 AND expires_at > $now
+GROUP BY username;";
+            scmd.Parameters.AddWithValue("$now", now);
+            using var sr = scmd.ExecuteReader();
+            while (sr.Read())
+                sessionCounts[sr.GetString(0)] = sr.GetInt32(1);
+        }
+        catch { }
+
+        var result = new List<PanelUserInfo>();
+        string primaryUser;
+        lock (_lock) primaryUser = _config.Username;
+
+        result.Add(new PanelUserInfo
+        {
+            Id = 0,
+            Username = primaryUser,
+            DisplayName = $"{primaryUser} (Compte principal)",
+            Role = PanelRoles.Admin,
+            Enabled = true,
+            IsPrimaryAdmin = true,
+            CreatedAt = "",
+            CreatedBy = "setup",
+            ActiveSessions = sessionCounts.GetValueOrDefault(primaryUser, 0)
+        });
+
+        try
+        {
+            using var conn = _db.OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
+SELECT id, username, display_name, role, enabled, created_at, created_by, last_login_at
+FROM panel_users
+ORDER BY id ASC;";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var uname = r.GetString(1);
+                result.Add(new PanelUserInfo
+                {
+                    Id = r.GetInt64(0),
+                    Username = uname,
+                    DisplayName = r.GetString(2),
+                    Role = PanelRoles.Normalize(r.GetString(3)),
+                    Enabled = r.GetInt32(4) == 1,
+                    IsPrimaryAdmin = false,
+                    CreatedAt = DateTimeOffset.FromUnixTimeSeconds(r.GetInt64(5)).ToString("O"),
+                    CreatedBy = r.GetString(6),
+                    LastLoginAt = r.IsDBNull(7) ? null : DateTimeOffset.FromUnixTimeSeconds(r.GetInt64(7)).ToString("O"),
+                    ActiveSessions = sessionCounts.GetValueOrDefault(uname, 0)
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Failed to list panel users: {ex.Message}");
+        }
+
+        return result;
+    }
+
+    public (bool Ok, string Message, PanelUserInfo? User) CreateUser(CreatePanelUserRequest req, string createdBy)
+    {
+        var username = (req.Username ?? "").Trim();
+        if (username.Length < 2 || username.Length > 48)
+            return (false, "L'identifiant doit contenir entre 2 et 48 caractères.", null);
+
+        if (!System.Text.RegularExpressions.Regex.IsMatch(username, @"^[a-zA-Z0-9._-]+$"))
+            return (false, "L'identifiant ne peut contenir que lettres, chiffres, points, tirets et underscores.", null);
+
+        if (!PanelRoles.IsValid(req.Role))
+            return (false, "Grade invalide. Choisissez Administrateur, Opérateur ou Lecteur.", null);
+
+        if (string.IsNullOrEmpty(req.Password) || req.Password.Length < 8)
+            return (false, "Le mot de passe doit contenir au moins 8 caractères.", null);
+
+        var displayName = (req.DisplayName ?? "").Trim();
+        if (string.IsNullOrEmpty(displayName)) displayName = username;
+        if (displayName.Length > 80) displayName = displayName[..80];
+
+        lock (_lock)
+        {
+            if (string.Equals(username, _config.Username, StringComparison.OrdinalIgnoreCase))
+                return (false, "Cet identifiant est déjà utilisé par le compte administrateur principal.", null);
+        }
+
+        if (FindSecondaryUserByUsername(username) != null)
+            return (false, $"Un compte nommé « {username} » existe déjà.", null);
+
+        var saltBytes = RandomNumberGenerator.GetBytes(16);
+        var salt = Convert.ToBase64String(saltBytes);
+        var hash = HashPassword(req.Password, saltBytes);
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var role = PanelRoles.Normalize(req.Role);
+
+        try
+        {
+            using var conn = _db.OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
+INSERT INTO panel_users (username, display_name, role, password_hash, password_salt, enabled, created_at, created_by)
+VALUES ($u, $dn, $r, $h, $s, 1, $now, $by);
+SELECT last_insert_rowid();";
+            cmd.Parameters.AddWithValue("$u", username);
+            cmd.Parameters.AddWithValue("$dn", displayName);
+            cmd.Parameters.AddWithValue("$r", role);
+            cmd.Parameters.AddWithValue("$h", hash);
+            cmd.Parameters.AddWithValue("$s", salt);
+            cmd.Parameters.AddWithValue("$now", now);
+            cmd.Parameters.AddWithValue("$by", createdBy);
+            var id = Convert.ToInt64(cmd.ExecuteScalar());
+
+            return (true, $"Compte « {username} » ({PanelRoles.LabelFr(role)}) créé.", new PanelUserInfo
+            {
+                Id = id,
+                Username = username,
+                DisplayName = displayName,
+                Role = role,
+                Enabled = true,
+                IsPrimaryAdmin = false,
+                CreatedAt = DateTimeOffset.FromUnixTimeSeconds(now).ToString("O"),
+                CreatedBy = createdBy,
+                ActiveSessions = 0
+            });
+        }
+        catch (Exception ex)
+        {
+            return (false, $"Erreur lors de la création du compte : {ex.Message}", null);
+        }
+    }
+
+    public (bool Ok, string Message, string? AffectedUsername) UpdateUser(long id, UpdatePanelUserRequest req)
+    {
+        if (id <= 0)
+            return (false, "Le compte principal ne peut pas être modifié depuis cette route (utilisez Paramètres → Sécurité).", null);
+
+        try
+        {
+            using var conn = _db.OpenConnection();
+            string? username;
+            string currentRole;
+            bool currentEnabled;
+            using (var get = conn.CreateCommand())
+            {
+                get.CommandText = "SELECT username, role, enabled FROM panel_users WHERE id = $id LIMIT 1;";
+                get.Parameters.AddWithValue("$id", id);
+                using var r = get.ExecuteReader();
+                if (!r.Read()) return (false, "Compte introuvable.", null);
+                username = r.GetString(0);
+                currentRole = r.GetString(1);
+                currentEnabled = r.GetInt32(2) == 1;
+            }
+
+            if (req.Role != null && !PanelRoles.IsValid(req.Role))
+                return (false, "Grade invalide.", username);
+
+            if (!string.IsNullOrEmpty(req.Password) && req.Password.Length < 8)
+                return (false, "Le nouveau mot de passe doit contenir au moins 8 caractères.", username);
+
+            var nextRole = req.Role != null ? PanelRoles.Normalize(req.Role) : currentRole;
+            var nextEnabled = req.Enabled ?? currentEnabled;
+            var sets = new List<string>();
+            using var upd = conn.CreateCommand();
+
+            if (req.DisplayName != null)
+            {
+                var dn = req.DisplayName.Trim();
+                if (dn.Length > 80) dn = dn[..80];
+                sets.Add("display_name = $dn");
+                upd.Parameters.AddWithValue("$dn", string.IsNullOrEmpty(dn) ? username : dn);
+            }
+            if (req.Role != null)
+            {
+                sets.Add("role = $role");
+                upd.Parameters.AddWithValue("$role", nextRole);
+            }
+            if (req.Enabled.HasValue)
+            {
+                sets.Add("enabled = $en");
+                upd.Parameters.AddWithValue("$en", nextEnabled ? 1 : 0);
+            }
+            if (!string.IsNullOrEmpty(req.Password))
+            {
+                var saltBytes = RandomNumberGenerator.GetBytes(16);
+                sets.Add("password_salt = $salt");
+                sets.Add("password_hash = $hash");
+                upd.Parameters.AddWithValue("$salt", Convert.ToBase64String(saltBytes));
+                upd.Parameters.AddWithValue("$hash", HashPassword(req.Password, saltBytes));
+            }
+
+            if (sets.Count == 0)
+                return (true, "Aucune modification demandée.", username);
+
+            upd.CommandText = $"UPDATE panel_users SET {string.Join(", ", sets)} WHERE id = $id;";
+            upd.Parameters.AddWithValue("$id", id);
+            upd.ExecuteNonQuery();
+
+            // Révoque les sessions si le compte est désactivé ou le mot de passe réinitialisé
+            if (!nextEnabled || !string.IsNullOrEmpty(req.Password))
+                RevokeUserSessions(username);
+
+            return (true, $"Compte « {username} » mis à jour.", username);
+        }
+        catch (Exception ex)
+        {
+            return (false, $"Erreur lors de la mise à jour : {ex.Message}", null);
+        }
+    }
+
+    public (bool Ok, string Message, string? DeletedUsername) DeleteUser(long id)
+    {
+        if (id <= 0)
+            return (false, "Le compte administrateur principal ne peut pas être supprimé.", null);
+
+        try
+        {
+            using var conn = _db.OpenConnection();
+            string? username;
+            using (var get = conn.CreateCommand())
+            {
+                get.CommandText = "SELECT username FROM panel_users WHERE id = $id LIMIT 1;";
+                get.Parameters.AddWithValue("$id", id);
+                username = get.ExecuteScalar()?.ToString();
+            }
+
+            if (string.IsNullOrEmpty(username))
+                return (false, "Compte introuvable.", null);
+
+            using (var del = conn.CreateCommand())
+            {
+                del.CommandText = "DELETE FROM panel_users WHERE id = $id;";
+                del.Parameters.AddWithValue("$id", id);
+                del.ExecuteNonQuery();
+            }
+
+            RevokeUserSessions(username);
+            return (true, $"Compte « {username} » supprimé et ses sessions révoquées.", username);
+        }
+        catch (Exception ex)
+        {
+            return (false, $"Erreur lors de la suppression : {ex.Message}", null);
+        }
+    }
+
+    public int RevokeUserSessions(string username)
+    {
+        if (string.IsNullOrWhiteSpace(username)) return 0;
+        try
+        {
+            using var conn = _db.OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE panel_sessions SET revoked = 1 WHERE username = $u COLLATE NOCASE AND revoked = 0;";
+            cmd.Parameters.AddWithValue("$u", username.Trim());
+            return cmd.ExecuteNonQuery();
+        }
+        catch
+        {
+            return 0;
+        }
     }
 
     private void RecordSessionInDb(string sid, string username, string ip, string userAgent, long now, long exp)

@@ -89,6 +89,33 @@ CREATE TABLE IF NOT EXISTS panel_sessions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_panel_sessions_active ON panel_sessions(revoked, expires_at);
+
+CREATE TABLE IF NOT EXISTS panel_users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    display_name TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT 'viewer',
+    password_hash TEXT NOT NULL,
+    password_salt TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    created_by TEXT NOT NULL DEFAULT 'system',
+    last_login_at INTEGER NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_panel_users_username ON panel_users(username);
+
+CREATE TABLE IF NOT EXISTS ops_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    author TEXT NOT NULL,
+    author_role TEXT NOT NULL DEFAULT 'admin',
+    category TEXT NOT NULL DEFAULT 'note',
+    message TEXT NOT NULL,
+    synced_discord INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_ops_notes_ts ON ops_notes(ts DESC);
 ";
             cmd.ExecuteNonQuery();
 
