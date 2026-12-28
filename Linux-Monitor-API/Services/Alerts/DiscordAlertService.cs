@@ -47,6 +47,7 @@ public class DiscordAlertService : BackgroundService
     private readonly AuditService _auditService;
     private readonly InformationServices _infoService;
     private readonly VersionService _versionService;
+    private readonly IServiceProvider _serviceProvider;
     private readonly ConcurrentDictionary<string, string> _notifiedVersions = new(StringComparer.Ordinal);
     private volatile bool _diskAlertNotified;
 
@@ -63,7 +64,8 @@ public class DiscordAlertService : BackgroundService
         ModulesService modulesService,
         AuditService auditService,
         InformationServices infoService,
-        VersionService versionService)
+        VersionService versionService,
+        IServiceProvider serviceProvider)
     {
         _cpuServices = cpuServices;
         _memoryServices = memoryServices;
@@ -76,6 +78,7 @@ public class DiscordAlertService : BackgroundService
         _auditService = auditService;
         _infoService = infoService;
         _versionService = versionService;
+        _serviceProvider = serviceProvider;
 
         var dataDir = Environment.GetEnvironmentVariable("DATA_DIR");
         if (string.IsNullOrWhiteSpace(dataDir))
@@ -655,30 +658,66 @@ public class DiscordAlertService : BackgroundService
     private async Task CheckAndNotifyUpdatesAsync(AlertConfig cfg, CancellationToken ct)
     {
         var versions = await _versionService.GetVersionInfoAsync();
-        var available = new List<(string Name, ComponentVersionInfo Version)>();
+        var pending = new List<(string Key, string Label, string Current, string Latest, string ReleaseUrl)>();
 
         if (versions.Api.UpdateAvailable && versions.Api.Latest is { } apiVersion &&
             (!_notifiedVersions.TryGetValue("api", out var notifiedApi) || notifiedApi != apiVersion))
         {
-            available.Add(("API", versions.Api));
+            pending.Add(("api", "Linux-Monitor API", versions.Api.Current, apiVersion, versions.Api.ReleaseUrl));
         }
 
         if (versions.Dashboard.UpdateAvailable && versions.Dashboard.Latest is { } dashboardVersion &&
             (!_notifiedVersions.TryGetValue("dashboard", out var notifiedDashboard) || notifiedDashboard != dashboardVersion))
         {
-            available.Add(("Dashboard", versions.Dashboard));
+            pending.Add(("dashboard", "Linux-Monitor Dashboard", versions.Dashboard.Current, dashboardVersion, versions.Dashboard.ReleaseUrl));
         }
 
-        if (available.Count == 0)
+        // Vérifier également les mises à jour des modules installés
+        try
+        {
+            var modules = await _modulesService.GetModulesAsync(false);
+            if (_serviceProvider.GetService<BackupRestoreService>() is { } backup)
+                modules.Add(await backup.GetSummaryAsync(false));
+            if (_serviceProvider.GetService<UpdateSchedulerModuleService>() is { } sysUpd)
+                modules.Add(await sysUpd.GetSummaryAsync(false));
+            if (_serviceProvider.GetService<DockerMonitorService>() is { } docker)
+                modules.Add(await docker.GetSummaryAsync(false));
+            if (_serviceProvider.GetService<SpeedtestModuleService>() is { } speedtest)
+                modules.Add(await speedtest.GetSummaryAsync(false));
+            if (_serviceProvider.GetService<DiskCleanerModuleService>() is { } cleaner)
+                modules.Add(await cleaner.GetSummaryAsync(false));
+
+            foreach (var mod in modules)
+            {
+                if (!mod.Installed || !mod.UpdateAvailable || string.IsNullOrWhiteSpace(mod.LatestVersion))
+                    continue;
+
+                var key = $"module:{mod.Id}";
+                if (!_notifiedVersions.TryGetValue(key, out var notifiedVer) || notifiedVer != mod.LatestVersion)
+                {
+                    pending.Add((
+                        key,
+                        $"Module {mod.Name}",
+                        mod.InstalledVersion ?? "inconnue",
+                        mod.LatestVersion,
+                        mod.ReleaseUrl ?? mod.RepoUrl
+                    ));
+                }
+            }
+        }
+        catch { /* non-blocking */ }
+
+        if (pending.Count == 0)
             return;
 
-        var fields = available.Select(item => (object)new
+        var fields = pending.Select(item => (object)new
         {
-            name = $"Linux-Monitor {item.Name}",
-            value = $"Installée : **{item.Version.Current}**\nNouvelle version : **[{item.Version.Latest}]({item.Version.ReleaseUrl})**",
+            name = item.Label,
+            value = $"Installée : **{item.Current}**\nNouvelle version : **[{item.Latest}]({item.ReleaseUrl})**",
             inline = false
         });
 
+        var hasModulesOnly = pending.All(p => p.Key.StartsWith("module:", StringComparison.Ordinal));
         var payload = new
         {
             username = "Linux-Monitor • Mises à jour",
@@ -686,7 +725,9 @@ public class DiscordAlertService : BackgroundService
             {
                 new
                 {
-                    title = "Mise à jour Linux-Monitor disponible",
+                    title = hasModulesOnly
+                        ? "Mise à jour de module disponible"
+                        : "Mise à jour Linux-Monitor disponible",
                     description = $"Une nouvelle version est disponible sur **{Environment.MachineName}**.",
                     color = 0x3B82F6,
                     fields,
@@ -699,12 +740,12 @@ public class DiscordAlertService : BackgroundService
         var (ok, message) = await PostToDiscordAsync(cfg.DiscordWebhookUrl, payload, ct);
         if (!ok)
         {
-            Console.Error.WriteLine($"Discord update notification failed: {message}");
+            Console.Error.WriteLine($"Update notification failed: {message}");
             return;
         }
 
-        foreach (var item in available)
-            _notifiedVersions[item.Name == "API" ? "api" : "dashboard"] = item.Version.Latest!;
+        foreach (var item in pending)
+            _notifiedVersions[item.Key] = item.Latest;
     }
 
     private async Task CheckAndSendDailyDigestAsync(AlertConfig cfg, CancellationToken ct)
