@@ -276,7 +276,7 @@ public static class SetupGatePage
                     <button type="submit">{{(createAccount ? "Créer le mot de passe" : "Ouvrir l'assistant")}}</button>
                   </form>
                 </div>
-                <footer>Tools-Linux · Accès protégé par code d'installation</footer>
+                <footer>© 2026 Tools-Linux · Licence MIT · Accès protégé par code d'installation</footer>
               </main>
             </body>
             </html>
