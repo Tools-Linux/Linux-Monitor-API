@@ -154,3 +154,8 @@ Contributions are welcome! Please read:
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Development setup, branch conventions (`dev`), and Pull Request checklist
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — Community standards
 - [SECURITY.md](SECURITY.md) — Private vulnerability reporting
+---
+
+## License
+
+Copyright © 2026 **Tools-Linux**. Licensed under the [MIT License](LICENSE).

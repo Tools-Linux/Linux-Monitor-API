@@ -52,6 +52,16 @@ public class AlertsController : ControllerBase
         return Ok(new { ok = true, message });
     }
 
+    [HttpPost("test-channel")]
+    public async Task<IActionResult> TestChannel([FromBody] TestChannelRequest request, CancellationToken ct)
+    {
+        var (ok, message) = await _alertService.SendTestChannelAsync(request, ct);
+        if (!ok)
+            return BadRequest(new { ok = false, message });
+
+        return Ok(new { ok = true, message });
+    }
+
     [HttpPost("digest/send")]
     public async Task<IActionResult> SendDailyDigestNow([FromBody] TestWebhookRequest? request)
     {

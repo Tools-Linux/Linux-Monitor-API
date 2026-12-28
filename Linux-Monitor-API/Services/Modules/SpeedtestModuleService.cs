@@ -406,6 +406,7 @@ public class SpeedtestModuleService : BackgroundService
                 bool notify, onlySlow;
                 double minDl;
                 string webhook;
+                List<SpeedtestSample> chartSamples;
                 lock (_lock)
                 {
                     _history.Add(sample);
@@ -416,6 +417,7 @@ public class SpeedtestModuleService : BackgroundService
                     onlySlow = _config.NotifyOnlyIfSlow;
                     minDl = _config.MinDownloadMbps;
                     webhook = _config.DiscordWebhookUrl;
+                    chartSamples = _history.TakeLast(15).ToList();
                     SaveHistoryLocked();
                     SaveConfigLocked();
                 }
@@ -423,6 +425,7 @@ public class SpeedtestModuleService : BackgroundService
                 var isSlow = sample.DownloadMbps < minDl;
                 if (notify && (!onlySlow || isSlow))
                 {
+                    var chartPng = await RenderSpeedtestChartPngAsync(chartSamples, ct);
                     await _discord.SendModuleEmbedAsync(
                         "Speedtest",
                         isSlow
@@ -438,7 +441,9 @@ public class SpeedtestModuleService : BackgroundService
                             new { name = "Ping / Jitter", value = $"`{sample.PingMs:F1} ms` / `{sample.JitterMs:F1} ms`", inline = true }
                         ],
                         webhook,
-                        ct);
+                        ct,
+                        imageBytes: chartPng,
+                        imageFileName: "speedtest-chart.png");
                 }
             }
         }
@@ -467,6 +472,150 @@ public class SpeedtestModuleService : BackgroundService
         finally
         {
             lock (_lock) { _testRunning = false; }
+        }
+    }
+
+    private async Task<byte[]?> RenderSpeedtestChartPngAsync(List<SpeedtestSample> samples, CancellationToken ct)
+    {
+        if (samples.Count == 0) return null;
+
+        object chartConfig;
+        if (samples.Count == 1)
+        {
+            var s = samples[0];
+            chartConfig = new
+            {
+                type = "bar",
+                data = new
+                {
+                    labels = new[] { "Download (Mbps)", "Upload (Mbps)" },
+                    datasets = new object[]
+                    {
+                        new
+                        {
+                            label = Environment.MachineName,
+                            data = new[] { Math.Round(s.DownloadMbps, 1), Math.Round(s.UploadMbps, 1) },
+                            backgroundColor = new[] { "rgba(16,185,129,0.75)", "rgba(59,130,246,0.75)" },
+                            borderColor = new[] { "#10B981", "#3B82F6" },
+                            borderWidth = 2,
+                            borderRadius = 6
+                        }
+                    }
+                },
+                options = new
+                {
+                    plugins = new
+                    {
+                        legend = new { display = false },
+                        title = new
+                        {
+                            display = true,
+                            text = $"Speedtest — {Environment.MachineName} ({s.PingMs:F1} ms)",
+                            color = "#F3F4F6",
+                            font = new { size = 14 }
+                        }
+                    },
+                    scales = new
+                    {
+                        x = new { ticks = new { color = "#E5E7EB" }, grid = new { color = "rgba(255,255,255,0.06)" } },
+                        y = new { beginAtZero = true, ticks = new { color = "#9CA3AF" }, grid = new { color = "rgba(255,255,255,0.08)" } }
+                    }
+                }
+            };
+        }
+        else
+        {
+            var labels = samples.Select(s =>
+                DateTimeOffset.TryParse(s.Timestamp, out var dt)
+                    ? dt.ToLocalTime().ToString("dd/MM HH:mm")
+                    : "").ToArray();
+
+            var dlData = samples.Select(s => Math.Round(s.DownloadMbps, 1)).ToArray();
+            var ulData = samples.Select(s => Math.Round(s.UploadMbps, 1)).ToArray();
+
+            chartConfig = new
+            {
+                type = "line",
+                data = new
+                {
+                    labels,
+                    datasets = new object[]
+                    {
+                        new
+                        {
+                            label = "Download (Mbps)",
+                            data = dlData,
+                            borderColor = "#10B981",
+                            backgroundColor = "rgba(16,185,129,0.18)",
+                            fill = true,
+                            tension = 0.35,
+                            pointRadius = 3,
+                            borderWidth = 2.5
+                        },
+                        new
+                        {
+                            label = "Upload (Mbps)",
+                            data = ulData,
+                            borderColor = "#3B82F6",
+                            backgroundColor = "rgba(59,130,246,0.14)",
+                            fill = true,
+                            tension = 0.35,
+                            pointRadius = 3,
+                            borderWidth = 2.5
+                        }
+                    }
+                },
+                options = new
+                {
+                    plugins = new
+                    {
+                        legend = new { labels = new { color = "#E5E7EB", font = new { size = 12 } } },
+                        title = new
+                        {
+                            display = true,
+                            text = $"Historique Speedtest — {Environment.MachineName}",
+                            color = "#F3F4F6",
+                            font = new { size = 14 }
+                        }
+                    },
+                    scales = new
+                    {
+                        x = new
+                        {
+                            ticks = new { color = "#9CA3AF", maxRotation = 0 },
+                            grid = new { color = "rgba(255,255,255,0.06)" }
+                        },
+                        y = new
+                        {
+                            beginAtZero = true,
+                            ticks = new { color = "#9CA3AF" },
+                            grid = new { color = "rgba(255,255,255,0.08)" }
+                        }
+                    }
+                }
+            };
+        }
+
+        try
+        {
+            var reqBody = JsonSerializer.Serialize(new
+            {
+                version = "4",
+                width = 720,
+                height = 300,
+                backgroundColor = "#131417",
+                format = "png",
+                chart = chartConfig
+            });
+            using var content = new StringContent(reqBody, System.Text.Encoding.UTF8, "application/json");
+            using var resp = await _githubHttp.PostAsync("https://quickchart.io/chart", content, ct);
+            if (!resp.IsSuccessStatusCode) return null;
+            var bytes = await resp.Content.ReadAsByteArrayAsync(ct);
+            return bytes.Length > 100 ? bytes : null;
+        }
+        catch
+        {
+            return null;
         }
     }
 

@@ -127,3 +127,8 @@ Les contributions sont les bienvenues ! Consultez :
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Guide de contribution, branche cible (`dev`) et checklist PR
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — Code de conduite
 - [SECURITY.md](SECURITY.md) — Signalement privé de vulnérabilité
+---
+
+## Licence
+
+Copyright © 2026 **Tools-Linux**. Distribué sous licence [MIT](LICENSE).

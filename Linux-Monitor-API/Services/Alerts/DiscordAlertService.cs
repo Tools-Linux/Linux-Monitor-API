@@ -47,6 +47,7 @@ public class DiscordAlertService : BackgroundService
     private readonly AuditService _auditService;
     private readonly InformationServices _infoService;
     private readonly VersionService _versionService;
+    private readonly IServiceProvider _serviceProvider;
     private readonly ConcurrentDictionary<string, string> _notifiedVersions = new(StringComparer.Ordinal);
     private volatile bool _diskAlertNotified;
 
@@ -63,7 +64,8 @@ public class DiscordAlertService : BackgroundService
         ModulesService modulesService,
         AuditService auditService,
         InformationServices infoService,
-        VersionService versionService)
+        VersionService versionService,
+        IServiceProvider serviceProvider)
     {
         _cpuServices = cpuServices;
         _memoryServices = memoryServices;
@@ -76,6 +78,7 @@ public class DiscordAlertService : BackgroundService
         _auditService = auditService;
         _infoService = infoService;
         _versionService = versionService;
+        _serviceProvider = serviceProvider;
 
         var dataDir = Environment.GetEnvironmentVariable("DATA_DIR");
         if (string.IsNullOrWhiteSpace(dataDir))
@@ -169,6 +172,27 @@ public class DiscordAlertService : BackgroundService
         if (digestTz.Length > 64 || !IsValidTimeZone(digestTz))
             return (false, $"Fuseau horaire invalide : « {digestTz} ».", GetConfig());
 
+        var incomingChannels = incoming.Channels ?? new NotificationChannelsConfig();
+        var tg = incomingChannels.Telegram ?? new TelegramChannelConfig();
+        var ntfy = incomingChannels.Ntfy ?? new NtfyChannelConfig();
+        var gotify = incomingChannels.Gotify ?? new GotifyChannelConfig();
+        var gw = incomingChannels.GenericWebhook ?? new GenericWebhookChannelConfig();
+
+        var ntfyUrl = string.IsNullOrWhiteSpace(ntfy.ServerUrl) ? "https://ntfy.sh" : ntfy.ServerUrl.Trim().TrimEnd('/');
+        if (ntfy.Enabled && (!IsValidHttpUrl(ntfyUrl) || string.IsNullOrWhiteSpace(ntfy.Topic)))
+            return (false, "ntfy : indiquez une URL de serveur valide et un nom de topic.", GetConfig());
+
+        var gotifyUrl = (gotify.ServerUrl ?? "").Trim().TrimEnd('/');
+        if (gotify.Enabled && (!IsValidHttpUrl(gotifyUrl) || string.IsNullOrWhiteSpace(gotify.AppToken)))
+            return (false, "Gotify : indiquez une URL de serveur valide et un jeton d'application.", GetConfig());
+
+        var gwUrl = (gw.Url ?? "").Trim();
+        if (gw.Enabled && !IsValidHttpUrl(gwUrl))
+            return (false, "Webhook générique : indiquez une URL HTTP/HTTPS valide.", GetConfig());
+
+        if (tg.Enabled && (string.IsNullOrWhiteSpace(tg.BotToken) || string.IsNullOrWhiteSpace(tg.ChatId)))
+            return (false, "Telegram : indiquez un Bot Token et un Chat ID.", GetConfig());
+
         lock (_configLock)
         {
             var sanitized = new AlertConfig
@@ -176,6 +200,34 @@ public class DiscordAlertService : BackgroundService
                 Enabled = incoming.Enabled,
                 DiscordWebhookUrl = url,
                 CooldownMinutes = Math.Clamp(incoming.CooldownMinutes, 1, 1440),
+                Channels = new NotificationChannelsConfig
+                {
+                    Telegram = new TelegramChannelConfig
+                    {
+                        Enabled = tg.Enabled,
+                        BotToken = (tg.BotToken ?? "").Trim(),
+                        ChatId = (tg.ChatId ?? "").Trim()
+                    },
+                    Ntfy = new NtfyChannelConfig
+                    {
+                        Enabled = ntfy.Enabled,
+                        ServerUrl = ntfyUrl,
+                        Topic = (ntfy.Topic ?? "").Trim().TrimStart('/'),
+                        AccessToken = (ntfy.AccessToken ?? "").Trim()
+                    },
+                    Gotify = new GotifyChannelConfig
+                    {
+                        Enabled = gotify.Enabled,
+                        ServerUrl = gotifyUrl,
+                        AppToken = (gotify.AppToken ?? "").Trim()
+                    },
+                    GenericWebhook = new GenericWebhookChannelConfig
+                    {
+                        Enabled = gw.Enabled,
+                        Url = gwUrl,
+                        AuthHeader = (gw.AuthHeader ?? "").Trim()
+                    }
+                },
                 Thresholds = new AlertThresholds
                 {
                     Cpu = Math.Clamp(incoming.Thresholds?.Cpu ?? 85, 10, 100),
@@ -258,8 +310,8 @@ public class DiscordAlertService : BackgroundService
         CancellationToken ct = default)
     {
         var cfg = GetConfig();
-        if (!IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl))
-            return (false, "Aucun webhook Discord configuré.");
+        if (!IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl) && !HasAnyExtraChannel(cfg))
+            return (false, "Aucun canal de notification configuré.");
 
         var host = Environment.MachineName;
         var isShutdown = action.Equals("shutdown", StringComparison.OrdinalIgnoreCase);
@@ -296,7 +348,7 @@ public class DiscordAlertService : BackgroundService
     }
 
     /// <summary>
-    /// Envoie un embed Discord pour un module (System Updates, Speedtest, Backup).
+    /// Envoie un embed Discord (et vers tous les autres canaux actifs) pour un module (System Updates, Speedtest, Backup, Cleaner, Ops Log).
     /// Si overrideWebhookUrl est renseigné, il est utilisé en priorité ; sinon le webhook global du panel est utilisé.
     /// </summary>
     public async Task<(bool Ok, string Message)> SendModuleEmbedAsync(
@@ -306,35 +358,43 @@ public class DiscordAlertService : BackgroundService
         int color,
         object[]? fields = null,
         string? overrideWebhookUrl = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? imageUrl = null,
+        byte[]? imageBytes = null,
+        string imageFileName = "chart.png")
     {
         var cfg = GetConfig();
         var targetWebhook = !string.IsNullOrWhiteSpace(overrideWebhookUrl)
             ? overrideWebhookUrl.Trim()
             : cfg.DiscordWebhookUrl;
 
-        if (!IsValidDiscordWebhookUrl(targetWebhook))
-            return (false, "Aucun webhook Discord valide configuré (ni sur le module, ni dans les Paramètres globaux).");
+        if (!IsValidDiscordWebhookUrl(targetWebhook) && !HasAnyExtraChannel(cfg))
+            return (false, "Aucun canal de notification configuré (ni Discord, ni Telegram/ntfy/Gotify/Webhook).");
 
         var host = Environment.MachineName;
+        var safeFileName = string.IsNullOrWhiteSpace(imageFileName) ? "chart.png" : imageFileName;
+        var embed = new Dictionary<string, object?>
+        {
+            ["title"] = title,
+            ["description"] = description,
+            ["color"] = color,
+            ["fields"] = fields ?? Array.Empty<object>(),
+            ["footer"] = new { text = $"Linux-Monitor • {moduleName} ({host})" },
+            ["timestamp"] = DateTimeOffset.UtcNow.ToString("O")
+        };
+
+        if (imageBytes is { Length: > 0 })
+            embed["image"] = new { url = $"attachment://{safeFileName}" };
+        else if (!string.IsNullOrWhiteSpace(imageUrl) && IsValidHttpUrl(imageUrl))
+            embed["image"] = new { url = imageUrl };
+
         var payload = new
         {
             username = $"Linux-Monitor • {moduleName}",
-            embeds = new[]
-            {
-                new
-                {
-                    title,
-                    description,
-                    color,
-                    fields = fields ?? Array.Empty<object>(),
-                    footer = new { text = $"Linux-Monitor • {moduleName} ({host})" },
-                    timestamp = DateTimeOffset.UtcNow.ToString("O")
-                }
-            }
+            embeds = new[] { embed }
         };
 
-        return await PostToDiscordAsync(targetWebhook, payload, ct);
+        return await PostToDiscordAsync(targetWebhook, payload, ct, imageBytes, safeFileName);
     }
 
     public async Task<(bool Ok, string Message)> SendNodeStatusEmbedAsync(
@@ -348,8 +408,8 @@ public class DiscordAlertService : BackgroundService
         CancellationToken ct = default)
     {
         var cfg = GetConfig();
-        if (!cfg.Enabled || !IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl))
-            return (false, "Alertes Discord désactivées ou webhook non configuré.");
+        if (!cfg.Enabled || !HasAnyConfiguredChannel(cfg))
+            return (false, "Alertes désactivées ou aucun canal configuré.");
 
         var masterHost = Environment.MachineName;
         var title = isOnline
@@ -407,8 +467,8 @@ public class DiscordAlertService : BackgroundService
         CancellationToken ct = default)
     {
         var cfg = GetConfig();
-        if (!IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl))
-            return (false, "Aucun webhook Discord configuré.");
+        if (!IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl) && !HasAnyExtraChannel(cfg))
+            return (false, "Aucun canal de notification configuré.");
 
         var host = Environment.MachineName;
         var isCritical = rule.Severity.Equals("critical", StringComparison.OrdinalIgnoreCase);
@@ -454,8 +514,8 @@ public class DiscordAlertService : BackgroundService
             ? cfg.DiscordWebhookUrl
             : overrideWebhookUrl.Trim();
 
-        if (!IsValidDiscordWebhookUrl(webhookUrl))
-            return (false, "Veuillez configurer une URL de webhook Discord valide.");
+        if (!IsValidDiscordWebhookUrl(webhookUrl) && !HasAnyExtraChannel(cfg))
+            return (false, "Veuillez configurer au moins un canal de notification (Discord, Telegram, ntfy, Gotify ou Webhook).");
 
         var cpu = await _cpuServices.Get();
         var mem = await _memoryServices.GetAsync();
@@ -570,7 +630,7 @@ public class DiscordAlertService : BackgroundService
             try
             {
                 var cfg = GetConfig();
-                if (IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl))
+                if (HasAnyConfiguredChannel(cfg))
                 {
                     if (cfg.Enabled)
                         await CheckAndNotifyAsync(cfg, stoppingToken);
@@ -603,30 +663,68 @@ public class DiscordAlertService : BackgroundService
     private async Task CheckAndNotifyUpdatesAsync(AlertConfig cfg, CancellationToken ct)
     {
         var versions = await _versionService.GetVersionInfoAsync();
-        var available = new List<(string Name, ComponentVersionInfo Version)>();
+        var pending = new List<(string Key, string Label, string Current, string Latest, string ReleaseUrl)>();
 
         if (versions.Api.UpdateAvailable && versions.Api.Latest is { } apiVersion &&
             (!_notifiedVersions.TryGetValue("api", out var notifiedApi) || notifiedApi != apiVersion))
         {
-            available.Add(("API", versions.Api));
+            pending.Add(("api", "Linux-Monitor API", versions.Api.Current, apiVersion, versions.Api.ReleaseUrl));
         }
 
         if (versions.Dashboard.UpdateAvailable && versions.Dashboard.Latest is { } dashboardVersion &&
             (!_notifiedVersions.TryGetValue("dashboard", out var notifiedDashboard) || notifiedDashboard != dashboardVersion))
         {
-            available.Add(("Dashboard", versions.Dashboard));
+            pending.Add(("dashboard", "Linux-Monitor Dashboard", versions.Dashboard.Current, dashboardVersion, versions.Dashboard.ReleaseUrl));
         }
 
-        if (available.Count == 0)
+        // Vérifier également les mises à jour des modules installés
+        try
+        {
+            var modules = await _modulesService.GetModulesAsync(false);
+            if (_serviceProvider.GetService<BackupRestoreService>() is { } backup)
+                modules.Add(await backup.GetSummaryAsync(false));
+            if (_serviceProvider.GetService<UpdateSchedulerModuleService>() is { } sysUpd)
+                modules.Add(await sysUpd.GetSummaryAsync(false));
+            if (_serviceProvider.GetService<DockerMonitorService>() is { } docker)
+                modules.Add(await docker.GetSummaryAsync(false));
+            if (_serviceProvider.GetService<SpeedtestModuleService>() is { } speedtest)
+                modules.Add(await speedtest.GetSummaryAsync(false));
+            if (_serviceProvider.GetService<DiskCleanerModuleService>() is { } cleaner)
+                modules.Add(await cleaner.GetSummaryAsync(false));
+            if (_serviceProvider.GetService<Fail2banModuleService>() is { } fail2ban)
+                modules.Add(await fail2ban.GetSummaryAsync(false));
+
+            foreach (var mod in modules)
+            {
+                if (!mod.Installed || !mod.UpdateAvailable || string.IsNullOrWhiteSpace(mod.LatestVersion))
+                    continue;
+
+                var key = $"module:{mod.Id}";
+                if (!_notifiedVersions.TryGetValue(key, out var notifiedVer) || notifiedVer != mod.LatestVersion)
+                {
+                    pending.Add((
+                        key,
+                        $"Module {mod.Name}",
+                        mod.InstalledVersion ?? "inconnue",
+                        mod.LatestVersion,
+                        mod.ReleaseUrl ?? mod.RepoUrl
+                    ));
+                }
+            }
+        }
+        catch { /* non-blocking */ }
+
+        if (pending.Count == 0)
             return;
 
-        var fields = available.Select(item => (object)new
+        var fields = pending.Select(item => (object)new
         {
-            name = $"Linux-Monitor {item.Name}",
-            value = $"Installée : **{item.Version.Current}**\nNouvelle version : **[{item.Version.Latest}]({item.Version.ReleaseUrl})**",
+            name = item.Label,
+            value = $"Installée : **{item.Current}**\nNouvelle version : **[{item.Latest}]({item.ReleaseUrl})**",
             inline = false
         });
 
+        var hasModulesOnly = pending.All(p => p.Key.StartsWith("module:", StringComparison.Ordinal));
         var payload = new
         {
             username = "Linux-Monitor • Mises à jour",
@@ -634,7 +732,9 @@ public class DiscordAlertService : BackgroundService
             {
                 new
                 {
-                    title = "Mise à jour Linux-Monitor disponible",
+                    title = hasModulesOnly
+                        ? "Mise à jour de module disponible"
+                        : "Mise à jour Linux-Monitor disponible",
                     description = $"Une nouvelle version est disponible sur **{Environment.MachineName}**.",
                     color = 0x3B82F6,
                     fields,
@@ -647,17 +747,17 @@ public class DiscordAlertService : BackgroundService
         var (ok, message) = await PostToDiscordAsync(cfg.DiscordWebhookUrl, payload, ct);
         if (!ok)
         {
-            Console.Error.WriteLine($"Discord update notification failed: {message}");
+            Console.Error.WriteLine($"Update notification failed: {message}");
             return;
         }
 
-        foreach (var item in available)
-            _notifiedVersions[item.Name == "API" ? "api" : "dashboard"] = item.Version.Latest!;
+        foreach (var item in pending)
+            _notifiedVersions[item.Key] = item.Latest;
     }
 
     private async Task CheckAndSendDailyDigestAsync(AlertConfig cfg, CancellationToken ct)
     {
-        if (!cfg.DailyDigest.Enabled || !IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl))
+        if (!cfg.DailyDigest.Enabled || !HasAnyConfiguredChannel(cfg))
             return;
 
         var tz = ResolveTimeZone(cfg.DailyDigest.TimeZone);
@@ -796,27 +896,315 @@ public class DiscordAlertService : BackgroundService
         }
     }
 
+    public async Task<(bool Ok, string Message)> SendTestChannelAsync(TestChannelRequest req, CancellationToken ct = default)
+    {
+        var cfg = GetConfig();
+        var ch = req.Channels ?? cfg.Channels ?? new NotificationChannelsConfig();
+        var host = Environment.MachineName;
+        var title = $"Test Linux-Monitor — {host}";
+        var body = $"Notification de test envoyée avec succès depuis le serveur {host}.";
+
+        return (req.Channel ?? "").Trim().ToLowerInvariant() switch
+        {
+            "telegram" => await SendToTelegramAsync(ch.Telegram, title, body, ct),
+            "ntfy" => await SendToNtfyAsync(ch.Ntfy, title, body, priority: 3, ct),
+            "gotify" => await SendToGotifyAsync(ch.Gotify, title, body, priority: 5, ct),
+            "webhook" => await SendToGenericWebhookAsync(ch.GenericWebhook, title, body, 0x10B981, ct),
+            _ => (false, "Canal inconnu (attendu : telegram, ntfy, gotify ou webhook).")
+        };
+    }
+
     private async Task<(bool Ok, string Message)> PostToDiscordAsync(
         string webhookUrl,
         object payload,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        byte[]? imageBytes = null,
+        string imageFileName = "chart.png")
+    {
+        var cfg = GetConfig();
+        var json = JsonSerializer.Serialize(payload, JsonOptions);
+        var (title, body, color, imageUrl) = ExtractPlainMessage(json);
+        var priority = color == 0xEF4444 ? 5 : color == 0xF59E0B ? 4 : 3;
+
+        var tasks = new List<(string Name, Task<(bool Ok, string Msg)> Task)>();
+
+        if (IsValidDiscordWebhookUrl(webhookUrl))
+            tasks.Add(("Discord", SendRawToDiscordAsync(webhookUrl, json, ct, imageBytes, imageFileName)));
+
+        var ch = cfg.Channels ?? new NotificationChannelsConfig();
+        if (ch.Telegram.Enabled)
+            tasks.Add(("Telegram", SendToTelegramAsync(ch.Telegram, title, body, ct, imageUrl, imageBytes, imageFileName)));
+        if (ch.Ntfy.Enabled)
+            tasks.Add(("ntfy", SendToNtfyAsync(ch.Ntfy, title, body, priority, ct, imageUrl)));
+        if (ch.Gotify.Enabled)
+            tasks.Add(("Gotify", SendToGotifyAsync(ch.Gotify, title, body, priority + 2, ct)));
+        if (ch.GenericWebhook.Enabled)
+            tasks.Add(("Webhook", SendToGenericWebhookAsync(ch.GenericWebhook, title, body, color, ct, imageUrl)));
+
+        if (tasks.Count == 0)
+            return (false, "Aucun canal de notification actif.");
+
+        await Task.WhenAll(tasks.Select(t => t.Task));
+
+        var okNames = new List<string>();
+        var errParts = new List<string>();
+        foreach (var (name, task) in tasks)
+        {
+            var (ok, msg) = task.Result;
+            if (ok) okNames.Add(name);
+            else errParts.Add($"{name}: {msg}");
+        }
+
+        if (okNames.Count > 0)
+        {
+            var summary = $"Envoyé via {string.Join(", ", okNames)}" +
+                          (errParts.Count > 0 ? $" (échecs : {string.Join(" ; ", errParts)})" : " !");
+            return (true, summary);
+        }
+
+        return (false, string.Join(" | ", errParts));
+    }
+
+    private async Task<(bool Ok, string Message)> SendRawToDiscordAsync(
+        string webhookUrl,
+        string json,
+        CancellationToken ct,
+        byte[]? imageBytes = null,
+        string imageFileName = "chart.png")
     {
         try
         {
-            var json = JsonSerializer.Serialize(payload, JsonOptions);
-            using var content = new StringContent(json, Encoding.UTF8, "application/json");
-            using var response = await _httpClient.PostAsync(webhookUrl, content, ct);
+            HttpResponseMessage response;
+            if (imageBytes is { Length: > 0 })
+            {
+                using var form = new MultipartFormDataContent();
+                form.Add(new StringContent(json, Encoding.UTF8, "application/json"), "payload_json");
+                var fileContent = new ByteArrayContent(imageBytes);
+                fileContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("image/png");
+                form.Add(fileContent, "files[0]", string.IsNullOrWhiteSpace(imageFileName) ? "chart.png" : imageFileName);
+                response = await _httpClient.PostAsync(webhookUrl, form, ct);
+            }
+            else
+            {
+                using var content = new StringContent(json, Encoding.UTF8, "application/json");
+                response = await _httpClient.PostAsync(webhookUrl, content, ct);
+            }
 
-            if (response.IsSuccessStatusCode)
-                return (true, "Embed Discord envoyé avec succès !");
-
-            var body = await response.Content.ReadAsStringAsync(ct);
-            return (false, $"Discord a renvoyé HTTP {(int)response.StatusCode}: {body}");
+            using (response)
+            {
+                if (response.IsSuccessStatusCode)
+                    return (true, "Embed Discord envoyé !");
+                var respBody = await response.Content.ReadAsStringAsync(ct);
+                return (false, $"HTTP {(int)response.StatusCode}: {respBody}");
+            }
         }
         catch (Exception ex)
         {
-            return (false, $"Erreur d'envoi vers Discord : {ex.Message}");
+            return (false, ex.Message);
         }
+    }
+
+    private async Task<(bool Ok, string Message)> SendToTelegramAsync(
+        TelegramChannelConfig tg,
+        string title,
+        string body,
+        CancellationToken ct,
+        string? imageUrl = null,
+        byte[]? imageBytes = null,
+        string imageFileName = "chart.png")
+    {
+        var token = (tg.BotToken ?? "").Trim();
+        var chatId = (tg.ChatId ?? "").Trim();
+        if (string.IsNullOrEmpty(token) || string.IsNullOrEmpty(chatId))
+            return (false, "Bot Token ou Chat ID manquant.");
+
+        try
+        {
+            var text = $"{title}\n\n{body}";
+            if (imageBytes is { Length: > 0 })
+            {
+                var caption = text.Length > 1000 ? text[..1000] + "…" : text;
+                using var form = new MultipartFormDataContent();
+                form.Add(new StringContent(chatId), "chat_id");
+                form.Add(new StringContent(caption), "caption");
+                var photoContent = new ByteArrayContent(imageBytes);
+                photoContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("image/png");
+                form.Add(photoContent, "photo", string.IsNullOrWhiteSpace(imageFileName) ? "chart.png" : imageFileName);
+                using var photoResp = await _httpClient.PostAsync($"https://api.telegram.org/bot{token}/sendPhoto", form, ct);
+                if (photoResp.IsSuccessStatusCode) return (true, "Photo Telegram envoyée !");
+            }
+            else if (!string.IsNullOrWhiteSpace(imageUrl) && IsValidHttpUrl(imageUrl))
+            {
+                var caption = text.Length > 1000 ? text[..1000] + "…" : text;
+                var photoPayload = JsonSerializer.Serialize(new { chat_id = chatId, photo = imageUrl, caption });
+                using var photoContent = new StringContent(photoPayload, Encoding.UTF8, "application/json");
+                using var photoResp = await _httpClient.PostAsync($"https://api.telegram.org/bot{token}/sendPhoto", photoContent, ct);
+                if (photoResp.IsSuccessStatusCode) return (true, "Photo Telegram envoyée !");
+            }
+
+            if (text.Length > 3900) text = text[..3900] + "…";
+            var payload = JsonSerializer.Serialize(new { chat_id = chatId, text, disable_web_page_preview = true });
+            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+            using var resp = await _httpClient.PostAsync($"https://api.telegram.org/bot{token}/sendMessage", content, ct);
+            if (resp.IsSuccessStatusCode) return (true, "Message Telegram envoyé !");
+            return (false, $"HTTP {(int)resp.StatusCode}: {await resp.Content.ReadAsStringAsync(ct)}");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    private async Task<(bool Ok, string Message)> SendToNtfyAsync(NtfyChannelConfig ntfy, string title, string body, int priority, CancellationToken ct, string? imageUrl = null)
+    {
+        var baseUrl = string.IsNullOrWhiteSpace(ntfy.ServerUrl) ? "https://ntfy.sh" : ntfy.ServerUrl.Trim().TrimEnd('/');
+        var topic = (ntfy.Topic ?? "").Trim().TrimStart('/');
+        if (!IsValidHttpUrl(baseUrl) || string.IsNullOrEmpty(topic))
+            return (false, "Serveur ntfy ou topic invalide.");
+
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/{Uri.EscapeDataString(topic)}");
+            req.Content = new StringContent(body, Encoding.UTF8, "text/plain");
+            var safeTitle = new string(title.Where(c => c >= 32 && c <= 126).ToArray()).Trim();
+            if (!string.IsNullOrEmpty(safeTitle))
+                req.Headers.TryAddWithoutValidation("Title", safeTitle);
+            req.Headers.TryAddWithoutValidation("Priority", Math.Clamp(priority, 1, 5).ToString());
+            if (!string.IsNullOrWhiteSpace(imageUrl) && IsValidHttpUrl(imageUrl))
+                req.Headers.TryAddWithoutValidation("Attach", imageUrl);
+            if (!string.IsNullOrWhiteSpace(ntfy.AccessToken))
+                req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {ntfy.AccessToken.Trim()}");
+
+            using var resp = await _httpClient.SendAsync(req, ct);
+            if (resp.IsSuccessStatusCode) return (true, "Notification ntfy envoyée !");
+            return (false, $"HTTP {(int)resp.StatusCode}");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    private async Task<(bool Ok, string Message)> SendToGotifyAsync(GotifyChannelConfig gotify, string title, string body, int priority, CancellationToken ct)
+    {
+        var baseUrl = (gotify.ServerUrl ?? "").Trim().TrimEnd('/');
+        var token = (gotify.AppToken ?? "").Trim();
+        if (!IsValidHttpUrl(baseUrl) || string.IsNullOrEmpty(token))
+            return (false, "URL Gotify ou jeton manquant.");
+
+        try
+        {
+            var payload = JsonSerializer.Serialize(new { title, message = body, priority = Math.Clamp(priority, 1, 10) });
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/message");
+            req.Headers.TryAddWithoutValidation("X-Gotify-Key", token);
+            req.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+            using var resp = await _httpClient.SendAsync(req, ct);
+            if (resp.IsSuccessStatusCode) return (true, "Notification Gotify envoyée !");
+            return (false, $"HTTP {(int)resp.StatusCode}");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    private async Task<(bool Ok, string Message)> SendToGenericWebhookAsync(GenericWebhookChannelConfig gw, string title, string body, int color, CancellationToken ct, string? imageUrl = null)
+    {
+        var url = (gw.Url ?? "").Trim();
+        if (!IsValidHttpUrl(url))
+            return (false, "URL de webhook générique invalide.");
+
+        try
+        {
+            var severity = color == 0xEF4444 ? "critical" : color == 0xF59E0B ? "warning" : "info";
+            var payload = JsonSerializer.Serialize(new
+            {
+                source = "linux-monitor",
+                host = Environment.MachineName,
+                severity,
+                title,
+                message = body,
+                text = $"*{title}*\n{body}", // Compatible Slack / Mattermost
+                imageUrl,
+                timestamp = DateTimeOffset.UtcNow.ToString("O")
+            });
+            using var req = new HttpRequestMessage(HttpMethod.Post, url);
+            req.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+            if (!string.IsNullOrWhiteSpace(gw.AuthHeader))
+                req.Headers.TryAddWithoutValidation("Authorization", gw.AuthHeader.Trim());
+
+            using var resp = await _httpClient.SendAsync(req, ct);
+            if (resp.IsSuccessStatusCode) return (true, "Webhook générique envoyé !");
+            return (false, $"HTTP {(int)resp.StatusCode}");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    private static (string Title, string Body, int Color, string? ImageUrl) ExtractPlainMessage(string discordPayloadJson)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(discordPayloadJson);
+            if (doc.RootElement.TryGetProperty("embeds", out var embeds) &&
+                embeds.ValueKind == JsonValueKind.Array && embeds.GetArrayLength() > 0)
+            {
+                var first = embeds[0];
+                var title = first.TryGetProperty("title", out var t) ? t.GetString() ?? "Linux-Monitor" : "Linux-Monitor";
+                var desc = first.TryGetProperty("description", out var d) ? d.GetString() ?? "" : "";
+                var color = first.TryGetProperty("color", out var c) && c.TryGetInt32(out var ci) ? ci : 0x3B82F6;
+                string? imageUrl = null;
+                if (first.TryGetProperty("image", out var img) && img.ValueKind == JsonValueKind.Object &&
+                    img.TryGetProperty("url", out var imgUrlProp))
+                {
+                    imageUrl = imgUrlProp.GetString();
+                }
+
+                var sb = new StringBuilder();
+                if (!string.IsNullOrWhiteSpace(desc))
+                    sb.AppendLine(StripMarkdown(desc));
+
+                if (first.TryGetProperty("fields", out var fields) && fields.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var f in fields.EnumerateArray())
+                    {
+                        var fn = f.TryGetProperty("name", out var n) ? n.GetString() : null;
+                        var fv = f.TryGetProperty("value", out var v) ? v.GetString() : null;
+                        if (!string.IsNullOrWhiteSpace(fn) && !string.IsNullOrWhiteSpace(fv))
+                            sb.AppendLine($"• {fn} : {StripMarkdown(fv)}");
+                    }
+                }
+
+                return (title, sb.ToString().Trim(), color, imageUrl);
+            }
+        }
+        catch { }
+        return ("Linux-Monitor", "Nouvelle notification Linux-Monitor.", 0x3B82F6, null);
+    }
+
+    private static string StripMarkdown(string s) =>
+        s.Replace("**", "").Replace("```", "").Replace("`", "");
+
+    public static bool HasAnyExtraChannel(AlertConfig cfg)
+    {
+        var ch = cfg.Channels;
+        if (ch == null) return false;
+        return (ch.Telegram.Enabled && !string.IsNullOrWhiteSpace(ch.Telegram.BotToken) && !string.IsNullOrWhiteSpace(ch.Telegram.ChatId))
+            || (ch.Ntfy.Enabled && !string.IsNullOrWhiteSpace(ch.Ntfy.Topic))
+            || (ch.Gotify.Enabled && IsValidHttpUrl(ch.Gotify.ServerUrl) && !string.IsNullOrWhiteSpace(ch.Gotify.AppToken))
+            || (ch.GenericWebhook.Enabled && IsValidHttpUrl(ch.GenericWebhook.Url));
+    }
+
+    public static bool HasAnyConfiguredChannel(AlertConfig cfg) =>
+        IsValidDiscordWebhookUrl(cfg.DiscordWebhookUrl) || HasAnyExtraChannel(cfg);
+
+    public static bool IsValidHttpUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return false;
+        return Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
+               (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp);
     }
 
     public static bool IsValidDiscordWebhookUrl(string? url)
@@ -914,6 +1302,34 @@ public class DiscordAlertService : BackgroundService
                 Hour = src.DailyDigest.Hour,
                 Minute = src.DailyDigest.Minute,
                 LastSentDate = src.DailyDigest.LastSentDate
+            },
+            Channels = new NotificationChannelsConfig
+            {
+                Telegram = new TelegramChannelConfig
+                {
+                    Enabled = src.Channels?.Telegram?.Enabled ?? false,
+                    BotToken = src.Channels?.Telegram?.BotToken ?? "",
+                    ChatId = src.Channels?.Telegram?.ChatId ?? ""
+                },
+                Ntfy = new NtfyChannelConfig
+                {
+                    Enabled = src.Channels?.Ntfy?.Enabled ?? false,
+                    ServerUrl = string.IsNullOrWhiteSpace(src.Channels?.Ntfy?.ServerUrl) ? "https://ntfy.sh" : src.Channels.Ntfy.ServerUrl,
+                    Topic = src.Channels?.Ntfy?.Topic ?? "",
+                    AccessToken = src.Channels?.Ntfy?.AccessToken ?? ""
+                },
+                Gotify = new GotifyChannelConfig
+                {
+                    Enabled = src.Channels?.Gotify?.Enabled ?? false,
+                    ServerUrl = src.Channels?.Gotify?.ServerUrl ?? "",
+                    AppToken = src.Channels?.Gotify?.AppToken ?? ""
+                },
+                GenericWebhook = new GenericWebhookChannelConfig
+                {
+                    Enabled = src.Channels?.GenericWebhook?.Enabled ?? false,
+                    Url = src.Channels?.GenericWebhook?.Url ?? "",
+                    AuthHeader = src.Channels?.GenericWebhook?.AuthHeader ?? ""
+                }
             }
         };
     }
@@ -946,6 +1362,11 @@ public class DiscordAlertService : BackgroundService
                     }
                     parsed.SensitiveCommands.Accounts ??= [];
                     parsed.DailyDigest ??= new DailyDigestConfig();
+                    parsed.Channels ??= new NotificationChannelsConfig();
+                    parsed.Channels.Telegram ??= new TelegramChannelConfig();
+                    parsed.Channels.Ntfy ??= new NtfyChannelConfig();
+                    parsed.Channels.Gotify ??= new GotifyChannelConfig();
+                    parsed.Channels.GenericWebhook ??= new GenericWebhookChannelConfig();
                     return parsed;
                 }
             }

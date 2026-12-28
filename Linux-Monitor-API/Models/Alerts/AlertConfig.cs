@@ -56,6 +56,43 @@ public class DailyDigestConfig
     public string? LastSentDate { get; set; }
 }
 
+public class TelegramChannelConfig
+{
+    public bool Enabled { get; set; } = false;
+    public string BotToken { get; set; } = "";
+    public string ChatId { get; set; } = "";
+}
+
+public class NtfyChannelConfig
+{
+    public bool Enabled { get; set; } = false;
+    public string ServerUrl { get; set; } = "https://ntfy.sh";
+    public string Topic { get; set; } = "";
+    public string AccessToken { get; set; } = "";
+}
+
+public class GotifyChannelConfig
+{
+    public bool Enabled { get; set; } = false;
+    public string ServerUrl { get; set; } = "";
+    public string AppToken { get; set; } = "";
+}
+
+public class GenericWebhookChannelConfig
+{
+    public bool Enabled { get; set; } = false;
+    public string Url { get; set; } = "";
+    public string AuthHeader { get; set; } = "";
+}
+
+public class NotificationChannelsConfig
+{
+    public TelegramChannelConfig Telegram { get; set; } = new();
+    public NtfyChannelConfig Ntfy { get; set; } = new();
+    public GotifyChannelConfig Gotify { get; set; } = new();
+    public GenericWebhookChannelConfig GenericWebhook { get; set; } = new();
+}
+
 public class AlertConfig
 {
     public bool Enabled { get; set; } = false;
@@ -64,11 +101,19 @@ public class AlertConfig
     public AlertThresholds Thresholds { get; set; } = new();
     public SensitiveCommandsConfig SensitiveCommands { get; set; } = new();
     public DailyDigestConfig DailyDigest { get; set; } = new();
+    public NotificationChannelsConfig Channels { get; set; } = new();
 }
 
 public class TestWebhookRequest
 {
     public string? DiscordWebhookUrl { get; set; }
+}
+
+public class TestChannelRequest
+{
+    /// <summary>telegram | ntfy | gotify | webhook</summary>
+    public string Channel { get; set; } = "";
+    public NotificationChannelsConfig? Channels { get; set; }
 }
 
 public class TestSensitiveCommandRequest

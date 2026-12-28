@@ -253,6 +253,8 @@ public static class SetupGatePage
                   color: var(--fg-3);
                   font-size: 12px;
                 }
+                footer a { color: inherit; text-decoration: none; }
+                footer a:hover { color: var(--fg-2); text-decoration: underline; }
               </style>
             </head>
             <body>
@@ -276,7 +278,7 @@ public static class SetupGatePage
                     <button type="submit">{{(createAccount ? "Créer le mot de passe" : "Ouvrir l'assistant")}}</button>
                   </form>
                 </div>
-                <footer>Tools-Linux · Accès protégé par code d'installation</footer>
+                <footer><a href="https://github.com/Tools-Linux" target="_blank" rel="noreferrer">© 2026 Tools-Linux</a> · Licence MIT · Accès protégé par code d'installation</footer>
               </main>
             </body>
             </html>
