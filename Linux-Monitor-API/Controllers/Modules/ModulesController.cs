@@ -18,6 +18,7 @@ public class ModulesController : ControllerBase
     private readonly DockerMonitorService _dockerMonitor;
     private readonly SpeedtestModuleService _speedtest;
     private readonly DiskCleanerModuleService _diskCleaner;
+    private readonly Fail2banModuleService _fail2ban;
 
     public ModulesController(
         ModulesService modules,
@@ -26,6 +27,7 @@ public class ModulesController : ControllerBase
         DockerMonitorService dockerMonitor,
         SpeedtestModuleService speedtest,
         DiskCleanerModuleService diskCleaner,
+        Fail2banModuleService fail2ban,
         AuditService audit,
         AuthService auth)
     {
@@ -35,6 +37,7 @@ public class ModulesController : ControllerBase
         _dockerMonitor = dockerMonitor;
         _speedtest = speedtest;
         _diskCleaner = diskCleaner;
+        _fail2ban = fail2ban;
         _audit = audit;
         _auth = auth;
     }
@@ -48,7 +51,62 @@ public class ModulesController : ControllerBase
         modules.Add(await _dockerMonitor.GetSummaryAsync(force));
         modules.Add(await _speedtest.GetSummaryAsync(force));
         modules.Add(await _diskCleaner.GetSummaryAsync(force));
+        modules.Add(await _fail2ban.GetSummaryAsync(force));
         return Ok(new { modules });
+    }
+
+    [HttpGet("fail2ban")]
+    public async Task<IActionResult> GetFail2ban([FromQuery] bool force = false)
+    {
+        return Ok(await _fail2ban.GetDetailsAsync(force));
+    }
+
+    [HttpPost("fail2ban/install")]
+    public IActionResult InstallFail2ban()
+    {
+        var (ok, message) = _fail2ban.TriggerInstallOrUpdate(update: false);
+        _audit.Log("modules", ok ? "info" : "warn", "fail2ban_install", AuditService.GetActor(HttpContext, _auth), AuditService.GetClientIp(HttpContext), message, ok);
+        return ok ? Ok(new { ok = true, message }) : Conflict(new { ok = false, message });
+    }
+
+    [HttpPost("fail2ban/update")]
+    public IActionResult UpdateFail2ban()
+    {
+        var (ok, message) = _fail2ban.TriggerInstallOrUpdate(update: true);
+        _audit.Log("modules", ok ? "info" : "warn", "fail2ban_update", AuditService.GetActor(HttpContext, _auth), AuditService.GetClientIp(HttpContext), message, ok);
+        return ok ? Ok(new { ok = true, message }) : Conflict(new { ok = false, message });
+    }
+
+    [HttpPost("fail2ban/uninstall")]
+    public IActionResult UninstallFail2ban()
+    {
+        var (ok, message) = _fail2ban.TriggerUninstall();
+        _audit.Log("modules", ok ? "warn" : "info", "fail2ban_uninstall", AuditService.GetActor(HttpContext, _auth), AuditService.GetClientIp(HttpContext), message, ok);
+        return ok ? Ok(new { ok = true, message }) : Conflict(new { ok = false, message });
+    }
+
+    [HttpPost("fail2ban/config")]
+    public IActionResult SaveFail2banConfig([FromBody] Fail2banConfig req)
+    {
+        var (ok, message, config) = _fail2ban.UpdateConfig(req);
+        _audit.Log("modules", ok ? "info" : "warn", "fail2ban_config", AuditService.GetActor(HttpContext, _auth), AuditService.GetClientIp(HttpContext), message, ok);
+        return ok ? Ok(new { ok = true, message, config }) : BadRequest(new { ok = false, message });
+    }
+
+    [HttpPost("fail2ban/ban")]
+    public async Task<IActionResult> BanFail2banIp([FromBody] Fail2banIpActionRequest req, CancellationToken ct)
+    {
+        var (ok, message) = await _fail2ban.BanIpAsync(req.Jail, req.Ip, ct);
+        _audit.Log("security", ok ? "warn" : "info", "fail2ban_ban", AuditService.GetActor(HttpContext, _auth), AuditService.GetClientIp(HttpContext), message, ok);
+        return ok ? Ok(new { ok = true, message }) : BadRequest(new { ok = false, message });
+    }
+
+    [HttpPost("fail2ban/unban")]
+    public async Task<IActionResult> UnbanFail2banIp([FromBody] Fail2banIpActionRequest req, CancellationToken ct)
+    {
+        var (ok, message) = await _fail2ban.UnbanIpAsync(req.Jail, req.Ip, ct);
+        _audit.Log("security", ok ? "info" : "warn", "fail2ban_unban", AuditService.GetActor(HttpContext, _auth), AuditService.GetClientIp(HttpContext), message, ok);
+        return ok ? Ok(new { ok = true, message }) : BadRequest(new { ok = false, message });
     }
 
     [HttpGet("disk-cleaner")]

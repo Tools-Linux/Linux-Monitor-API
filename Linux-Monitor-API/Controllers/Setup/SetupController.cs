@@ -68,6 +68,7 @@ public class SetupController : ControllerBase
     private readonly DockerMonitorService _dockerMonitor;
     private readonly SpeedtestModuleService _speedtest;
     private readonly DiskCleanerModuleService _diskCleaner;
+    private readonly Fail2banModuleService _fail2ban;
     private readonly InformationServices _info;
     private readonly AuditService _audit;
     private readonly VersionService _version;
@@ -83,6 +84,7 @@ public class SetupController : ControllerBase
         DockerMonitorService dockerMonitor,
         SpeedtestModuleService speedtest,
         DiskCleanerModuleService diskCleaner,
+        Fail2banModuleService fail2ban,
         InformationServices info,
         AuditService audit,
         VersionService version)
@@ -97,6 +99,7 @@ public class SetupController : ControllerBase
         _dockerMonitor = dockerMonitor;
         _speedtest = speedtest;
         _diskCleaner = diskCleaner;
+        _fail2ban = fail2ban;
         _info = info;
         _audit = audit;
         _version = version;
@@ -123,6 +126,7 @@ public class SetupController : ControllerBase
         var dockerSummary = await _dockerMonitor.GetSummaryAsync(forceRefresh: false);
         var speedtestSummary = await _speedtest.GetSummaryAsync(forceRefresh: false);
         var cleanerSummary = await _diskCleaner.GetSummaryAsync(forceRefresh: false);
+        var fail2banSummary = await _fail2ban.GetSummaryAsync(forceRefresh: false);
 
         var availableModules = new[]
         {
@@ -179,6 +183,15 @@ public class SetupController : ControllerBase
                 category = cleanerSummary.Category,
                 repo = cleanerSummary.Repo,
                 installed = cleanerSummary.Installed
+            },
+            new
+            {
+                id = fail2banSummary.Id,
+                name = fail2banSummary.Name,
+                description = fail2banSummary.Description,
+                category = fail2banSummary.Category,
+                repo = fail2banSummary.Repo,
+                installed = fail2banSummary.Installed
             }
         };
 
@@ -407,6 +420,13 @@ public class SetupController : ControllerBase
             var (ok, msg) = _diskCleaner.TriggerInstallOrUpdate(update: false);
             if (ok) startedModules.Add("disk-cleaner");
             moduleMessages.Add($"Cleaner : {msg}");
+        }
+
+        if (requestedModules.Contains("fail2ban"))
+        {
+            var (ok, msg) = _fail2ban.TriggerInstallOrUpdate(update: false);
+            if (ok) startedModules.Add("fail2ban");
+            moduleMessages.Add($"Fail2ban : {msg}");
         }
 
         var moduleMsg = moduleMessages.Count > 0 ? string.Join(" | ", moduleMessages) : null;

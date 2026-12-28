@@ -359,7 +359,9 @@ public class DiscordAlertService : BackgroundService
         object[]? fields = null,
         string? overrideWebhookUrl = null,
         CancellationToken ct = default,
-        string? imageUrl = null)
+        string? imageUrl = null,
+        byte[]? imageBytes = null,
+        string imageFileName = "chart.png")
     {
         var cfg = GetConfig();
         var targetWebhook = !string.IsNullOrWhiteSpace(overrideWebhookUrl)
@@ -370,6 +372,7 @@ public class DiscordAlertService : BackgroundService
             return (false, "Aucun canal de notification configuré (ni Discord, ni Telegram/ntfy/Gotify/Webhook).");
 
         var host = Environment.MachineName;
+        var safeFileName = string.IsNullOrWhiteSpace(imageFileName) ? "chart.png" : imageFileName;
         var embed = new Dictionary<string, object?>
         {
             ["title"] = title,
@@ -380,7 +383,9 @@ public class DiscordAlertService : BackgroundService
             ["timestamp"] = DateTimeOffset.UtcNow.ToString("O")
         };
 
-        if (!string.IsNullOrWhiteSpace(imageUrl) && IsValidHttpUrl(imageUrl))
+        if (imageBytes is { Length: > 0 })
+            embed["image"] = new { url = $"attachment://{safeFileName}" };
+        else if (!string.IsNullOrWhiteSpace(imageUrl) && IsValidHttpUrl(imageUrl))
             embed["image"] = new { url = imageUrl };
 
         var payload = new
@@ -389,7 +394,7 @@ public class DiscordAlertService : BackgroundService
             embeds = new[] { embed }
         };
 
-        return await PostToDiscordAsync(targetWebhook, payload, ct);
+        return await PostToDiscordAsync(targetWebhook, payload, ct, imageBytes, safeFileName);
     }
 
     public async Task<(bool Ok, string Message)> SendNodeStatusEmbedAsync(
@@ -686,6 +691,8 @@ public class DiscordAlertService : BackgroundService
                 modules.Add(await speedtest.GetSummaryAsync(false));
             if (_serviceProvider.GetService<DiskCleanerModuleService>() is { } cleaner)
                 modules.Add(await cleaner.GetSummaryAsync(false));
+            if (_serviceProvider.GetService<Fail2banModuleService>() is { } fail2ban)
+                modules.Add(await fail2ban.GetSummaryAsync(false));
 
             foreach (var mod in modules)
             {
@@ -910,7 +917,9 @@ public class DiscordAlertService : BackgroundService
     private async Task<(bool Ok, string Message)> PostToDiscordAsync(
         string webhookUrl,
         object payload,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        byte[]? imageBytes = null,
+        string imageFileName = "chart.png")
     {
         var cfg = GetConfig();
         var json = JsonSerializer.Serialize(payload, JsonOptions);
@@ -920,11 +929,11 @@ public class DiscordAlertService : BackgroundService
         var tasks = new List<(string Name, Task<(bool Ok, string Msg)> Task)>();
 
         if (IsValidDiscordWebhookUrl(webhookUrl))
-            tasks.Add(("Discord", SendRawToDiscordAsync(webhookUrl, json, ct)));
+            tasks.Add(("Discord", SendRawToDiscordAsync(webhookUrl, json, ct, imageBytes, imageFileName)));
 
         var ch = cfg.Channels ?? new NotificationChannelsConfig();
         if (ch.Telegram.Enabled)
-            tasks.Add(("Telegram", SendToTelegramAsync(ch.Telegram, title, body, ct, imageUrl)));
+            tasks.Add(("Telegram", SendToTelegramAsync(ch.Telegram, title, body, ct, imageUrl, imageBytes, imageFileName)));
         if (ch.Ntfy.Enabled)
             tasks.Add(("ntfy", SendToNtfyAsync(ch.Ntfy, title, body, priority, ct, imageUrl)));
         if (ch.Gotify.Enabled)
@@ -956,16 +965,38 @@ public class DiscordAlertService : BackgroundService
         return (false, string.Join(" | ", errParts));
     }
 
-    private async Task<(bool Ok, string Message)> SendRawToDiscordAsync(string webhookUrl, string json, CancellationToken ct)
+    private async Task<(bool Ok, string Message)> SendRawToDiscordAsync(
+        string webhookUrl,
+        string json,
+        CancellationToken ct,
+        byte[]? imageBytes = null,
+        string imageFileName = "chart.png")
     {
         try
         {
-            using var content = new StringContent(json, Encoding.UTF8, "application/json");
-            using var response = await _httpClient.PostAsync(webhookUrl, content, ct);
-            if (response.IsSuccessStatusCode)
-                return (true, "Embed Discord envoyé !");
-            var respBody = await response.Content.ReadAsStringAsync(ct);
-            return (false, $"HTTP {(int)response.StatusCode}: {respBody}");
+            HttpResponseMessage response;
+            if (imageBytes is { Length: > 0 })
+            {
+                using var form = new MultipartFormDataContent();
+                form.Add(new StringContent(json, Encoding.UTF8, "application/json"), "payload_json");
+                var fileContent = new ByteArrayContent(imageBytes);
+                fileContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("image/png");
+                form.Add(fileContent, "files[0]", string.IsNullOrWhiteSpace(imageFileName) ? "chart.png" : imageFileName);
+                response = await _httpClient.PostAsync(webhookUrl, form, ct);
+            }
+            else
+            {
+                using var content = new StringContent(json, Encoding.UTF8, "application/json");
+                response = await _httpClient.PostAsync(webhookUrl, content, ct);
+            }
+
+            using (response)
+            {
+                if (response.IsSuccessStatusCode)
+                    return (true, "Embed Discord envoyé !");
+                var respBody = await response.Content.ReadAsStringAsync(ct);
+                return (false, $"HTTP {(int)response.StatusCode}: {respBody}");
+            }
         }
         catch (Exception ex)
         {
@@ -973,7 +1004,14 @@ public class DiscordAlertService : BackgroundService
         }
     }
 
-    private async Task<(bool Ok, string Message)> SendToTelegramAsync(TelegramChannelConfig tg, string title, string body, CancellationToken ct, string? imageUrl = null)
+    private async Task<(bool Ok, string Message)> SendToTelegramAsync(
+        TelegramChannelConfig tg,
+        string title,
+        string body,
+        CancellationToken ct,
+        string? imageUrl = null,
+        byte[]? imageBytes = null,
+        string imageFileName = "chart.png")
     {
         var token = (tg.BotToken ?? "").Trim();
         var chatId = (tg.ChatId ?? "").Trim();
@@ -983,7 +1021,19 @@ public class DiscordAlertService : BackgroundService
         try
         {
             var text = $"{title}\n\n{body}";
-            if (!string.IsNullOrWhiteSpace(imageUrl) && IsValidHttpUrl(imageUrl))
+            if (imageBytes is { Length: > 0 })
+            {
+                var caption = text.Length > 1000 ? text[..1000] + "…" : text;
+                using var form = new MultipartFormDataContent();
+                form.Add(new StringContent(chatId), "chat_id");
+                form.Add(new StringContent(caption), "caption");
+                var photoContent = new ByteArrayContent(imageBytes);
+                photoContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("image/png");
+                form.Add(photoContent, "photo", string.IsNullOrWhiteSpace(imageFileName) ? "chart.png" : imageFileName);
+                using var photoResp = await _httpClient.PostAsync($"https://api.telegram.org/bot{token}/sendPhoto", form, ct);
+                if (photoResp.IsSuccessStatusCode) return (true, "Photo Telegram envoyée !");
+            }
+            else if (!string.IsNullOrWhiteSpace(imageUrl) && IsValidHttpUrl(imageUrl))
             {
                 var caption = text.Length > 1000 ? text[..1000] + "…" : text;
                 var photoPayload = JsonSerializer.Serialize(new { chat_id = chatId, photo = imageUrl, caption });
