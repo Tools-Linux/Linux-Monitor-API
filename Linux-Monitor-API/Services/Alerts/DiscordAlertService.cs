@@ -345,7 +345,7 @@ public class DiscordAlertService : BackgroundService
     }
 
     /// <summary>
-    /// Envoie un embed Discord pour un module (System Updates, Speedtest, Backup).
+    /// Envoie un embed Discord (et vers tous les autres canaux actifs) pour un module (System Updates, Speedtest, Backup, Cleaner, Ops Log).
     /// Si overrideWebhookUrl est renseigné, il est utilisé en priorité ; sinon le webhook global du panel est utilisé.
     /// </summary>
     public async Task<(bool Ok, string Message)> SendModuleEmbedAsync(
@@ -355,7 +355,8 @@ public class DiscordAlertService : BackgroundService
         int color,
         object[]? fields = null,
         string? overrideWebhookUrl = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? imageUrl = null)
     {
         var cfg = GetConfig();
         var targetWebhook = !string.IsNullOrWhiteSpace(overrideWebhookUrl)
@@ -366,21 +367,23 @@ public class DiscordAlertService : BackgroundService
             return (false, "Aucun canal de notification configuré (ni Discord, ni Telegram/ntfy/Gotify/Webhook).");
 
         var host = Environment.MachineName;
+        var embed = new Dictionary<string, object?>
+        {
+            ["title"] = title,
+            ["description"] = description,
+            ["color"] = color,
+            ["fields"] = fields ?? Array.Empty<object>(),
+            ["footer"] = new { text = $"Linux-Monitor • {moduleName} ({host})" },
+            ["timestamp"] = DateTimeOffset.UtcNow.ToString("O")
+        };
+
+        if (!string.IsNullOrWhiteSpace(imageUrl) && IsValidHttpUrl(imageUrl))
+            embed["image"] = new { url = imageUrl };
+
         var payload = new
         {
             username = $"Linux-Monitor • {moduleName}",
-            embeds = new[]
-            {
-                new
-                {
-                    title,
-                    description,
-                    color,
-                    fields = fields ?? Array.Empty<object>(),
-                    footer = new { text = $"Linux-Monitor • {moduleName} ({host})" },
-                    timestamp = DateTimeOffset.UtcNow.ToString("O")
-                }
-            }
+            embeds = new[] { embed }
         };
 
         return await PostToDiscordAsync(targetWebhook, payload, ct);
@@ -870,7 +873,7 @@ public class DiscordAlertService : BackgroundService
     {
         var cfg = GetConfig();
         var json = JsonSerializer.Serialize(payload, JsonOptions);
-        var (title, body, color) = ExtractPlainMessage(json);
+        var (title, body, color, imageUrl) = ExtractPlainMessage(json);
         var priority = color == 0xEF4444 ? 5 : color == 0xF59E0B ? 4 : 3;
 
         var tasks = new List<(string Name, Task<(bool Ok, string Msg)> Task)>();
@@ -880,13 +883,13 @@ public class DiscordAlertService : BackgroundService
 
         var ch = cfg.Channels ?? new NotificationChannelsConfig();
         if (ch.Telegram.Enabled)
-            tasks.Add(("Telegram", SendToTelegramAsync(ch.Telegram, title, body, ct)));
+            tasks.Add(("Telegram", SendToTelegramAsync(ch.Telegram, title, body, ct, imageUrl)));
         if (ch.Ntfy.Enabled)
-            tasks.Add(("ntfy", SendToNtfyAsync(ch.Ntfy, title, body, priority, ct)));
+            tasks.Add(("ntfy", SendToNtfyAsync(ch.Ntfy, title, body, priority, ct, imageUrl)));
         if (ch.Gotify.Enabled)
             tasks.Add(("Gotify", SendToGotifyAsync(ch.Gotify, title, body, priority + 2, ct)));
         if (ch.GenericWebhook.Enabled)
-            tasks.Add(("Webhook", SendToGenericWebhookAsync(ch.GenericWebhook, title, body, color, ct)));
+            tasks.Add(("Webhook", SendToGenericWebhookAsync(ch.GenericWebhook, title, body, color, ct, imageUrl)));
 
         if (tasks.Count == 0)
             return (false, "Aucun canal de notification actif.");
@@ -929,7 +932,7 @@ public class DiscordAlertService : BackgroundService
         }
     }
 
-    private async Task<(bool Ok, string Message)> SendToTelegramAsync(TelegramChannelConfig tg, string title, string body, CancellationToken ct)
+    private async Task<(bool Ok, string Message)> SendToTelegramAsync(TelegramChannelConfig tg, string title, string body, CancellationToken ct, string? imageUrl = null)
     {
         var token = (tg.BotToken ?? "").Trim();
         var chatId = (tg.ChatId ?? "").Trim();
@@ -939,6 +942,15 @@ public class DiscordAlertService : BackgroundService
         try
         {
             var text = $"{title}\n\n{body}";
+            if (!string.IsNullOrWhiteSpace(imageUrl) && IsValidHttpUrl(imageUrl))
+            {
+                var caption = text.Length > 1000 ? text[..1000] + "…" : text;
+                var photoPayload = JsonSerializer.Serialize(new { chat_id = chatId, photo = imageUrl, caption });
+                using var photoContent = new StringContent(photoPayload, Encoding.UTF8, "application/json");
+                using var photoResp = await _httpClient.PostAsync($"https://api.telegram.org/bot{token}/sendPhoto", photoContent, ct);
+                if (photoResp.IsSuccessStatusCode) return (true, "Photo Telegram envoyée !");
+            }
+
             if (text.Length > 3900) text = text[..3900] + "…";
             var payload = JsonSerializer.Serialize(new { chat_id = chatId, text, disable_web_page_preview = true });
             using var content = new StringContent(payload, Encoding.UTF8, "application/json");
@@ -952,7 +964,7 @@ public class DiscordAlertService : BackgroundService
         }
     }
 
-    private async Task<(bool Ok, string Message)> SendToNtfyAsync(NtfyChannelConfig ntfy, string title, string body, int priority, CancellationToken ct)
+    private async Task<(bool Ok, string Message)> SendToNtfyAsync(NtfyChannelConfig ntfy, string title, string body, int priority, CancellationToken ct, string? imageUrl = null)
     {
         var baseUrl = string.IsNullOrWhiteSpace(ntfy.ServerUrl) ? "https://ntfy.sh" : ntfy.ServerUrl.Trim().TrimEnd('/');
         var topic = (ntfy.Topic ?? "").Trim().TrimStart('/');
@@ -967,6 +979,8 @@ public class DiscordAlertService : BackgroundService
             if (!string.IsNullOrEmpty(safeTitle))
                 req.Headers.TryAddWithoutValidation("Title", safeTitle);
             req.Headers.TryAddWithoutValidation("Priority", Math.Clamp(priority, 1, 5).ToString());
+            if (!string.IsNullOrWhiteSpace(imageUrl) && IsValidHttpUrl(imageUrl))
+                req.Headers.TryAddWithoutValidation("Attach", imageUrl);
             if (!string.IsNullOrWhiteSpace(ntfy.AccessToken))
                 req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {ntfy.AccessToken.Trim()}");
 
@@ -1003,7 +1017,7 @@ public class DiscordAlertService : BackgroundService
         }
     }
 
-    private async Task<(bool Ok, string Message)> SendToGenericWebhookAsync(GenericWebhookChannelConfig gw, string title, string body, int color, CancellationToken ct)
+    private async Task<(bool Ok, string Message)> SendToGenericWebhookAsync(GenericWebhookChannelConfig gw, string title, string body, int color, CancellationToken ct, string? imageUrl = null)
     {
         var url = (gw.Url ?? "").Trim();
         if (!IsValidHttpUrl(url))
@@ -1020,6 +1034,7 @@ public class DiscordAlertService : BackgroundService
                 title,
                 message = body,
                 text = $"*{title}*\n{body}", // Compatible Slack / Mattermost
+                imageUrl,
                 timestamp = DateTimeOffset.UtcNow.ToString("O")
             });
             using var req = new HttpRequestMessage(HttpMethod.Post, url);
@@ -1037,7 +1052,7 @@ public class DiscordAlertService : BackgroundService
         }
     }
 
-    private static (string Title, string Body, int Color) ExtractPlainMessage(string discordPayloadJson)
+    private static (string Title, string Body, int Color, string? ImageUrl) ExtractPlainMessage(string discordPayloadJson)
     {
         try
         {
@@ -1049,6 +1064,12 @@ public class DiscordAlertService : BackgroundService
                 var title = first.TryGetProperty("title", out var t) ? t.GetString() ?? "Linux-Monitor" : "Linux-Monitor";
                 var desc = first.TryGetProperty("description", out var d) ? d.GetString() ?? "" : "";
                 var color = first.TryGetProperty("color", out var c) && c.TryGetInt32(out var ci) ? ci : 0x3B82F6;
+                string? imageUrl = null;
+                if (first.TryGetProperty("image", out var img) && img.ValueKind == JsonValueKind.Object &&
+                    img.TryGetProperty("url", out var imgUrlProp))
+                {
+                    imageUrl = imgUrlProp.GetString();
+                }
 
                 var sb = new StringBuilder();
                 if (!string.IsNullOrWhiteSpace(desc))
@@ -1065,11 +1086,11 @@ public class DiscordAlertService : BackgroundService
                     }
                 }
 
-                return (title, sb.ToString().Trim(), color);
+                return (title, sb.ToString().Trim(), color, imageUrl);
             }
         }
         catch { }
-        return ("Linux-Monitor", "Nouvelle notification Linux-Monitor.", 0x3B82F6);
+        return ("Linux-Monitor", "Nouvelle notification Linux-Monitor.", 0x3B82F6, null);
     }
 
     private static string StripMarkdown(string s) =>
