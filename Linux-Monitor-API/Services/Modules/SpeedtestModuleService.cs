@@ -336,14 +336,14 @@ public class SpeedtestModuleService : BackgroundService
     {
         try
         {
-            // 1) Ping & Jitter (5 requêtes légères vers Cloudflare Edge)
+            // 1) Ping & Jitter (8 requêtes vers Cloudflare Edge ; la 1re sert de warmup TLS/TCP)
             var pings = new List<double>();
-            for (var i = 0; i < 5; i++)
+            for (var i = 0; i < 8; i++)
             {
                 var sw = Stopwatch.StartNew();
                 using var resp = await _speedHttp.GetAsync("https://speed.cloudflare.com/__down?bytes=0", ct);
                 sw.Stop();
-                if (resp.IsSuccessStatusCode)
+                if (resp.IsSuccessStatusCode && i > 0)
                     pings.Add(sw.Elapsed.TotalMilliseconds);
             }
 
@@ -360,38 +360,13 @@ public class SpeedtestModuleService : BackgroundService
                 jitter = diffs.Average();
             }
 
-            // 2) Download (20 Mo)
-            const int downloadBytes = 20_000_000;
-            var dlSw = Stopwatch.StartNew();
-            using (var dlResp = await _speedHttp.GetAsync($"https://speed.cloudflare.com/__down?bytes={downloadBytes}", HttpCompletionOption.ResponseHeadersRead, ct))
+            // 2) Download multi-flux adaptatif (4 flux parallèles, jusqu'à 200 Mo, fenêtre 6,5 s dont 1 s de warmup TCP)
+            var dlMbps = await MeasureDownloadMbpsAsync(ct);
+
+            // 3) Upload multi-flux (3 flux parallèles de 12 Mo = 36 Mo max, fenêtre 6 s)
+            var ulMbps = await MeasureUploadMbpsAsync(ct);
+
             {
-                dlResp.EnsureSuccessStatusCode();
-                await using var stream = await dlResp.Content.ReadAsStreamAsync(ct);
-                var buf = new byte[65536];
-                long totalRead = 0;
-                int n;
-                while ((n = await stream.ReadAsync(buf, ct)) > 0)
-                {
-                    totalRead += n;
-                }
-                dlSw.Stop();
-                var dlMbps = dlSw.Elapsed.TotalSeconds > 0
-                    ? (totalRead * 8.0) / (dlSw.Elapsed.TotalSeconds * 1_000_000.0)
-                    : 0;
-
-                // 3) Upload (8 Mo)
-                const int uploadBytes = 8_000_000;
-                var uploadPayload = new byte[uploadBytes];
-                var ulSw = Stopwatch.StartNew();
-                using var ulContent = new ByteArrayContent(uploadPayload);
-                ulContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-                using var ulResp = await _speedHttp.PostAsync("https://speed.cloudflare.com/__up", ulContent, ct);
-                ulResp.EnsureSuccessStatusCode();
-                ulSw.Stop();
-                var ulMbps = ulSw.Elapsed.TotalSeconds > 0
-                    ? (uploadBytes * 8.0) / (ulSw.Elapsed.TotalSeconds * 1_000_000.0)
-                    : 0;
-
                 var sample = new SpeedtestSample
                 {
                     Timestamp = DateTime.UtcNow.ToString("O"),
@@ -399,7 +374,7 @@ public class SpeedtestModuleService : BackgroundService
                     UploadMbps = Math.Round(ulMbps, 1),
                     PingMs = Math.Round(avgPing, 1),
                     JitterMs = Math.Round(jitter, 1),
-                    Server = "Cloudflare Edge",
+                    Server = "Cloudflare Edge (multi-flux)",
                     Trigger = trigger
                 };
 
@@ -473,6 +448,114 @@ public class SpeedtestModuleService : BackgroundService
         {
             lock (_lock) { _testRunning = false; }
         }
+    }
+
+    private async Task<double> MeasureDownloadMbpsAsync(CancellationToken ct)
+    {
+        const int streams = 4;
+        const int bytesPerStream = 50_000_000; // 4 x 50 Mo = 200 Mo max
+        const double warmupSec = 1.0;
+        const double maxWindowSec = 6.5;
+
+        using var windowCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        windowCts.CancelAfter(TimeSpan.FromSeconds(maxWindowSec));
+
+        var sw = Stopwatch.StartNew();
+        long measuredBytes = 0;
+        long totalBytes = 0;
+        double measureStartSec = warmupSec;
+
+        var tasks = Enumerable.Range(0, streams).Select(async _ =>
+        {
+            var buf = new byte[65536];
+            try
+            {
+                using var resp = await _speedHttp.GetAsync(
+                    $"https://speed.cloudflare.com/__down?bytes={bytesPerStream}",
+                    HttpCompletionOption.ResponseHeadersRead,
+                    windowCts.Token);
+                if (!resp.IsSuccessStatusCode) return;
+                await using var stream = await resp.Content.ReadAsStreamAsync(windowCts.Token);
+                int n;
+                while ((n = await stream.ReadAsync(buf, windowCts.Token)) > 0)
+                {
+                    Interlocked.Add(ref totalBytes, n);
+                    if (sw.Elapsed.TotalSeconds >= warmupSec)
+                        Interlocked.Add(ref measuredBytes, n);
+                }
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                // Fin normale de la fenêtre de mesure
+            }
+        });
+
+        await Task.WhenAll(tasks);
+        sw.Stop();
+
+        var elapsed = sw.Elapsed.TotalSeconds;
+        if (measuredBytes > 0 && elapsed > measureStartSec + 0.3)
+        {
+            var activeSec = elapsed - measureStartSec;
+            return (measuredBytes * 8.0) / (activeSec * 1_000_000.0);
+        }
+
+        if (totalBytes == 0 || elapsed <= 0)
+            throw new Exception("Échec du téléchargement de test.");
+        return (totalBytes * 8.0) / (elapsed * 1_000_000.0);
+    }
+
+    private async Task<double> MeasureUploadMbpsAsync(CancellationToken ct)
+    {
+        const int streams = 3;
+        const int chunkBytes = 12_000_000; // 3 x 12 Mo = 36 Mo
+        const double maxWindowSec = 8.0;
+
+        var payload = new byte[chunkBytes];
+        using var windowCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        windowCts.CancelAfter(TimeSpan.FromSeconds(maxWindowSec));
+
+        var sw = Stopwatch.StartNew();
+        long uploadedBytes = 0;
+
+        var tasks = Enumerable.Range(0, streams).Select(async _ =>
+        {
+            try
+            {
+                using var content = new ByteArrayContent(payload);
+                content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+                using var resp = await _speedHttp.PostAsync("https://speed.cloudflare.com/__up", content, windowCts.Token);
+                if (resp.IsSuccessStatusCode)
+                    Interlocked.Add(ref uploadedBytes, chunkBytes);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                // Fin normale de la fenêtre sur ligne lente
+            }
+        });
+
+        await Task.WhenAll(tasks);
+        sw.Stop();
+
+        // Repli sur un seul envoi de 4 Mo si la ligne est très lente et n'a terminé aucun flux de 12 Mo dans la fenêtre
+        if (uploadedBytes == 0)
+        {
+            const int fallbackBytes = 4_000_000;
+            var fbPayload = new byte[fallbackBytes];
+            var fbSw = Stopwatch.StartNew();
+            using var content = new ByteArrayContent(fbPayload);
+            content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+            using var resp = await _speedHttp.PostAsync("https://speed.cloudflare.com/__up", content, ct);
+            resp.EnsureSuccessStatusCode();
+            fbSw.Stop();
+            return fbSw.Elapsed.TotalSeconds > 0
+                ? (fallbackBytes * 8.0) / (fbSw.Elapsed.TotalSeconds * 1_000_000.0)
+                : 0;
+        }
+
+        return sw.Elapsed.TotalSeconds > 0
+            ? (uploadedBytes * 8.0) / (sw.Elapsed.TotalSeconds * 1_000_000.0)
+            : 0;
     }
 
     private async Task<byte[]?> RenderSpeedtestChartPngAsync(List<SpeedtestSample> samples, CancellationToken ct)
